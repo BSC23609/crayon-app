@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C20"
+BUILD = "C21"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -628,8 +628,8 @@ async def save_quote(request: Request, rid: int = None, u=Depends(user), c=Depen
             cur = c.execute("SELECT status FROM quotes WHERE id=%s", (rid,)).fetchone()
             if not cur:
                 raise HTTPException(404, "Quote not found")
-            if cur["status"] not in ("Draft", "Sent"):
-                raise HTTPException(400, f"A {cur['status']} quote cannot be edited - create a revision")
+            if cur["status"] != "Draft":
+                raise HTTPException(400, f"This quote is {cur['status']} - it cannot be changed. Click 'New revision' to change prices or items.")
             row = upsert(c, "quotes", list(head), head, rid)
         else:
             s = settings(c)
@@ -650,12 +650,15 @@ def revise_quote(rid: int, u=Depends(user), c=Depends(db)):
     need(u, "sales")
     with c.transaction():
         q = quote(rid, u, c)
+        if c.execute("SELECT 1 FROM quotes WHERE quote_no=%s AND status='Accepted'", (q["quote_no"],)).fetchone():
+            raise HTTPException(400, "This quotation is already converted to a sales order - it cannot be revised")
         maxrev = c.execute("SELECT max(rev) m FROM quotes WHERE quote_no=%s", (q["quote_no"],)).fetchone()["m"]
+        days = int(settings(c).get("quote_validity_days") or 7)
         new = c.execute(
             "INSERT INTO quotes(quote_no,rev,enquiry_id,customer_id,valid_till,discount_pct,freight,subtotal,discount_amt,"
-            "gst_amt,total,terms,notes,status,created_by) SELECT quote_no,%s,enquiry_id,customer_id,valid_till,discount_pct,"
+            "gst_amt,total,terms,notes,status,created_by) SELECT quote_no,%s,enquiry_id,customer_id,%s,discount_pct,"
             "freight,subtotal,discount_amt,gst_amt,total,terms,notes,'Draft',%s FROM quotes WHERE id=%s RETURNING id",
-            (maxrev + 1, u["id"], rid)).fetchone()["id"]
+            (maxrev + 1, today_ist() + dt.timedelta(days=days), u["id"], rid)).fetchone()["id"]
         c.execute("INSERT INTO quote_items(quote_id,product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort)"
                   " SELECT %s,product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort FROM quote_items"
                   " WHERE quote_id=%s", (new, rid))
@@ -667,8 +670,14 @@ def revise_quote(rid: int, u=Depends(user), c=Depends(db)):
 async def quote_status(rid: int, request: Request, u=Depends(user), c=Depends(db)):
     need(u, "sales")
     st = (await request.json()).get("status")
-    if st not in ("Draft", "Sent", "Rejected"):
+    allowed = {"Sent": ("Draft",), "Rejected": ("Draft", "Sent")}
+    if st not in allowed:
         raise HTTPException(400, "Invalid status")
+    cur = c.execute("SELECT status FROM quotes WHERE id=%s", (rid,)).fetchone()
+    if not cur:
+        raise HTTPException(404, "Quote not found")
+    if cur["status"] not in allowed[st]:
+        raise HTTPException(400, f"Quote is {cur['status']} - cannot mark it {st}")
     c.execute("UPDATE quotes SET status=%s WHERE id=%s", (st, rid))
     if st == "Rejected":
         c.execute("UPDATE enquiries SET status='Lost' WHERE id=(SELECT enquiry_id FROM quotes WHERE id=%s)", (rid,))
@@ -703,6 +712,13 @@ async def convert(rid: int, request: Request, u=Depends(user), c=Depends(db)):
         q = quote(rid, u, c)
         if q["status"] not in ("Draft", "Sent"):
             raise HTTPException(400, f"This quote is {q['status']} and cannot be converted")
+        if q["valid_till"] and q["valid_till"] < today_ist():
+            raise HTTPException(400, f"This quote expired on {q['valid_till']:%d-%m-%Y}. Click 'New revision' to confirm today's prices.")
+        dup = c.execute("SELECT o.so_no FROM orders o JOIN quotes x ON x.id=o.quote_id WHERE o.status<>'Rejected' AND "
+                        "(x.quote_no=%s OR (%s::int IS NOT NULL AND x.enquiry_id=%s)) LIMIT 1",
+                        (q["quote_no"], q["enquiry_id"], q["enquiry_id"])).fetchone()
+        if dup:
+            raise HTTPException(400, f"Sales order {dup['so_no']} already exists for this quotation / enquiry")
         why = approval_reasons(c, q, b.get("advance"), items=q.get("items"))
         st = "Pending Approval" if why else "Approved"
         o = c.execute("INSERT INTO orders(so_no,quote_id,customer_id,delivery_date,customer_po,total,advance,status,"

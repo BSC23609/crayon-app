@@ -244,13 +244,13 @@ function setL(i,k,v,redraw){const l=QL[i];l[k]=v;if(k==='product_id'){const p=PR
 function drawTot(){let sub=0,gst=0;const d=+$('#f_discount_pct').value||0,f=+$('#f_freight').value||0;QL.forEach(l=>{const a=calcLine(l).amt;sub+=a;gst+=a*(1-d/100)*(+l.gst_pct||0)/100});
  const disc=sub*d/100;$('#qtot').innerHTML=`<div><span>Sub total</span><span>${inr(sub)}</span></div>${d?`<div><span>Discount ${d}%</span><span>- ${inr(disc)}</span></div>`:''}<div><span>GST</span><span>${inr(gst)}</span></div>${f?`<div><span>Freight</span><span>${inr(f)}</span></div>`:''}<div class="g"><span>Total (Rs)</span><span>${inr(sub-disc+gst+f)}</span></div>`;
  const mx=+SET.max_discount_pct||0;if(d>mx)$('#qtot').innerHTML+=`<div class="warn">Discount above ${mx}% - the order will need approval.</div>`}
-async function quoteView(id){const q=await api('/api/quotes/'+id);const ed=['Draft','Sent'].includes(q.status)&&has('sales');const no=q.quote_no+(q.rev?' R'+q.rev:'');
+async function quoteView(id){const q=await api('/api/quotes/'+id);const ed=['Draft','Sent'].includes(q.status)&&has('sales'),dr=q.status==='Draft'&&has('sales');const no=q.quote_no+(q.rev?' R'+q.rev:'');
  $('#mbody').innerHTML=`<h3>Quotation ${esc(no)} ${pill(q.status)}</h3><div class="mut">${esc(q.customer)} · ${esc(q.quote_date)} · valid till ${esc(q.valid_till)}</div>
  <div class="sec">${table([{l:'Item',f:r=>esc(r.description)+(r.colour?' - '+esc(r.colour):'')},{l:'Length',r:1,f:r=>+r.length_ft?n3(r.length_ft):''},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Qty',r:1,f:r=>n3(r.qty)+' '+esc(r.uom)},{l:'Rate',r:1,f:r=>inr(r.rate)},{l:'GST%',r:1,f:r=>n3(r.gst_pct)},{l:'Amount',r:1,f:r=>inr(r.amount)}],q.items)}</div>
  <div class="tot"><div><span>Sub total</span><span>${inr(q.subtotal)}</span></div>${+q.discount_amt?`<div><span>Discount ${n3(q.discount_pct)}%</span><span>- ${inr(q.discount_amt)}</span></div>`:''}<div><span>GST</span><span>${inr(q.gst_amt)}</span></div>${+q.freight?`<div><span>Freight</span><span>${inr(q.freight)}</span></div>`:''}<div class="g"><span>Total (Rs)</span><span>${inr(q.total)}</span></div></div>
  <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button><a class="btn ghost" style="text-decoration:none" target="_blank" href="/print/quote/${q.id}">Print / PDF</a>
- ${ed?`<button class="btn ghost" onclick='quoteForm(${JSON.stringify(q).replace(/'/g,"&#39;")})'>Edit</button>`:''}
- ${has('sales')&&q.status!=='Revised'?`<button class="btn ghost" onclick="reviseQ(${q.id})">New revision</button>`:''}
+ ${dr?`<button class="btn ghost" onclick='quoteForm(${JSON.stringify(q).replace(/'/g,"&#39;")})'>Edit</button>`:''}
+ ${has('sales')&&['Draft','Sent','Rejected'].includes(q.status)?`<button class="btn ghost" onclick="reviseQ(${q.id})">New revision</button>`:''}
  ${ed&&q.status==='Draft'?`<button class="btn ghost" onclick="qStatus(${q.id},'Sent')">Mark sent</button>`:''}
  ${ed?`<button class="btn red" onclick="qStatus(${q.id},'Rejected')">Customer rejected</button><button class="btn amb" onclick="convertForm(${q.id})">Convert to Sales Order</button>`:''}</div>`;openM()}
 async function reviseQ(id){const q=await post(`/api/quotes/${id}/revise`);toast('Revision created');quoteForm(q)}
