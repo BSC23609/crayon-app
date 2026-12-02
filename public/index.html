@@ -60,6 +60,8 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 .pill.Running{background:#dcfce7;color:var(--ok)}
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;margin-bottom:6px}.cbox{padding:14px 16px}.ctitle{font-weight:700;color:var(--ink)}.csub{font-size:12px;color:var(--mut);margin-bottom:8px}
 .chtip{position:fixed;display:none;z-index:60;background:#15181B;color:#fff;font-size:12px;line-height:1.45;padding:7px 10px;border-radius:6px;pointer-events:none;box-shadow:0 4px 14px rgba(0,0,0,.2)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chipv{background:#e6edf2;color:var(--ink);padding:4px 10px;border-radius:14px;font-size:12px;cursor:pointer}.chipv.off{background:#f3f4f6;color:#9ca3af;text-decoration:line-through}
+.pill.Open{background:#e0ecff;color:#1d4ed8}.pill.In.stock{background:#dcfce7;color:var(--ok)}.pill.In.use{background:#fff3dc;color:#9a5b00}.pill.Consumed,.pill.Closed{background:#f3f4f6;color:#6b7280}
 .warn{background:#fff3dc;border:1px solid #f5d08a;padding:8px 12px;border-radius:6px;color:#7a4a00;margin:8px 0}
 @media(max-width:800px){.side{position:static;width:auto;flex-direction:row;overflow:auto}.mod{display:flex;align-items:center}.mitems{display:flex!important;border:0;margin:0}.side .logo,.side .foot{display:none}.main{margin:0;padding:14px}}
 </style>
@@ -83,9 +85,11 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 <div class="mitems"><a data-v="sdash">Sales Dashboard</a><a data-v="leads">Leads</a><a data-v="visits">Visits</a><a data-v="travel">Travel / Distance</a></div></div>
 <div class="mod open" id="m_sales"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Sales &amp; Dispatch</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="dash">Dashboard</a><a data-v="enq">Enquiries</a><a data-v="quote">Quotations</a><a data-v="order">Sales Orders</a>
-<a data-v="cut">Cutting Program</a><a data-v="disp">Dispatch</a><a data-v="cust">Customers</a><a data-v="prod">Products &amp; Rates</a></div></div>
+<a data-v="disp">Dispatch</a><a data-v="cust">Customers</a><a data-v="prod">Products &amp; Rates</a></div></div>
+<div class="mod open" id="m_prodn"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Production</span><i>&#9662;</i></div>
+<div class="mitems"><a data-v="jobs">Job Cards</a><a data-v="coils">Coil Stock</a><a data-v="panal">Production Analysis</a></div></div>
 <div class="mod adm" id="m_admin"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Admin</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="users">Users</a><a data-v="set">Settings</a></div></div>
+<div class="mitems"><a data-v="users">Users</a><a data-v="masters">Masters</a><a data-v="importer">Import Data</a><a data-v="set">Settings</a></div></div>
 <div class="foot"><span id="who"></span><br><a style="padding:4px 0" onclick="chgPw()">Change password</a><a style="padding:4px 0" onclick="logout()">Log out</a><span id="build"></span></div></nav>
 <main class="main" id="view"></main>
 </div>
@@ -124,12 +128,12 @@ async function boot(){try{ME=await api('/api/me')}catch(e){return showLogin()}
  $('#login').style.display='none';$('#app').style.display='block';$('#who').textContent=ME.name+' ('+ME.roles.join(', ')+')';$('#build').textContent=' · build '+ME.build;
  document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');
  await loadMasters();route();trkInit()}
-async function loadMasters(){[CUST,PROD,SET]=await Promise.all([api('/api/customers'),api('/api/products'),api('/api/settings')]);USERS=await api('/api/users')}
+let LISTS={};async function loadMasters(){[CUST,PROD,SET,LISTS]=await Promise.all([api('/api/customers'),api('/api/products'),api('/api/settings'),api('/api/lists')]);USERS=await api('/api/users')}
 document.querySelectorAll('.side a[data-v]').forEach(a=>a.onclick=()=>{location.hash=a.dataset.v});
 window.onhashchange=route;
 function route(){const v=(location.hash.slice(1)||'dash').split('/')[0];document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.v===v));
  const on=document.querySelector('.side a.on');if(on)on.closest('.mod').classList.add('open');
- ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel}[v]||dash)()}
+ ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer}[v]||dash)()}
 
 /* ---------- generic form modal ---------- */
 function field(f,val){const v=val??f.def??'';
@@ -148,6 +152,7 @@ const custOpts=()=>[['','-- select --'],...CUST.filter(c=>c.active!==false).map(
 const userOpts=()=>[['','--'],...USERS.map(u=>[u.id,u.name])];
 function table(cols,rows,onClick){if(!rows.length)return '<div class="card mut">No records yet.</div>';
  return `<table class="t"><tr>${cols.map(c=>`<th class="${c.r?'r':''}">${c.l}</th>`).join('')}</tr>${rows.map((r,i)=>`<tr class="${onClick?'click':''}" data-i="${i}">${cols.map(c=>`<td class="${c.r?'r':''}">${c.f?c.f(r):esc(r[c.k])}</td>`).join('')}</tr>`).join('')}</table>`}
+function bindRowsIn(sel,rows,fn){document.querySelectorAll(sel+' tr.click').forEach(tr=>tr.onclick=()=>fn(rows[tr.dataset.i]))}
 function bindRows(rows,fn){document.querySelectorAll('#view tr.click').forEach(tr=>tr.onclick=()=>fn(rows[tr.dataset.i]))}
 function filterBar(statuses,cur,go){return `<select style="width:auto" onchange="${go}(this.value)"><option value="">All statuses</option>${statuses.map(s=>`<option ${s===cur?'selected':''}>${s}</option>`).join('')}</select>`}
 
@@ -179,22 +184,24 @@ function enqForm(r){form(r?'Enquiry '+r.enq_no:'New enquiry',[
 /* ---------- customers ---------- */
 async function cust(){CUST=await api('/api/customers');
  $('#view').innerHTML=`<h2>Customers</h2><div class="bar"><input style="max-width:280px" placeholder="Search" oninput="custFilter(this.value)"><span class="sp"></span>${has('sales')?'<button class="btn" onclick="custForm()">+ New customer</button>':''}</div><div id="clist"></div>`;custFilter('')}
-function custFilter(q){q=q.toLowerCase();const rows=CUST.filter(c=>(c.name+' '+(c.city||'')+' '+(c.mobile||'')+' '+(c.gstin||'')).toLowerCase().includes(q));
- $('#clist').innerHTML=table([{l:'Name',k:'name'},{l:'City',k:'city'},{l:'Mobile',k:'mobile'},{l:'GSTIN',k:'gstin'},{l:'Credit limit (Rs)',r:1,f:r=>inr(r.credit_limit)},{l:'Active',f:r=>r.active?'Yes':'No'}],rows,1);bindRows(rows,r=>custForm(r))}
+function custFilter(q){q=q.toLowerCase();const rows=CUST.filter(c=>(c.name+' '+(c.city||'')+' '+(c.area||'')+' '+(c.mobile||'')+' '+(c.gstin||'')+' '+(c.dsr_name||'')).toLowerCase().includes(q));
+ $('#clist').innerHTML=table([{l:'Name',k:'name'},{l:'Type',k:'customer_type'},{l:'Area / City',f:r=>esc(r.area||r.city||'')},{l:'Mobile',k:'mobile'},{l:'DSR',k:'dsr_name'},{l:'GSTIN',k:'gstin'},{l:'Credit limit (Rs)',r:1,f:r=>inr(r.credit_limit)},{l:'Active',f:r=>r.active?'Yes':'No'}],rows,1);bindRows(rows,r=>custForm(r))}
 function custForm(r,back){form(r?r.name:'New customer',[{k:'name',l:'Name'},{k:'gstin',l:'GSTIN'},{k:'contact_person',l:'Contact person'},{k:'mobile',l:'Mobile'},{k:'email',l:'Email'},
- {k:'city',l:'City'},{k:'state',l:'State',def:'Tamil Nadu'},{k:'credit_limit',l:'Credit limit (Rs) - 0 = cash/advance only',type:'number',def:0},{k:'active',l:'Active',type:'check'},{k:'address',l:'Address',type:'area',wide:1}],r,
- async b=>{const s=r?await put('/api/customers/'+r.id,b):await post('/api/customers',b);CUST=await api('/api/customers');toast('Customer saved');
+ {k:'city',l:'City'},{k:'state',l:'State',def:'Tamil Nadu'},{k:'credit_limit',l:'Credit limit (Rs) - 0 = cash/advance only',type:'number',def:0},{k:'active',l:'Active',type:'check'},{k:'address',l:'Address',type:'area',wide:1},
+ {type:'section',l:'Retailer details'},{k:'customer_type',l:'Customer type',type:'select',opts:['',...CTYPE]},{k:'area',l:'Area'},{k:'dsr_name',l:'DSR (field sales)'},{k:'birthday',l:'Owner birthday',type:'date'},{k:'anniversary',l:'Anniversary',type:'date'},
+ {k:'prog',l:'JSW retailer programme (given)',type:'multi',opts:PROG}],r&&{...r,prog:progList(r.programme)},
+ async b=>{b.programme=JSON.stringify(Object.fromEntries((b.prog?b.prog.split(', '):[]).filter(Boolean).map(x=>[x,'YES'])));delete b.prog;const s=r?await put('/api/customers/'+r.id,b):await post('/api/customers',b);CUST=await api('/api/customers');toast('Customer saved');
   if(back){enqForm({customer_id:s.id,contact_name:s.contact_person,mobile:s.mobile,enq_date:today(),owner_id:ME.id,status:'Open'})}else{closeM();cust()}})}
 
 /* ---------- products ---------- */
-const UOMS=[['rft','Running ft'],['sqft','Sq ft'],['kg','Kg'],['nos','Nos'],['box','Box']];
+const UOMS=[['sqm','SQM'],['kg','Kg'],['rft','Running ft'],['sqft','Sq ft'],['nos','Nos'],['box','Box']];
 async function prod(){PROD=await api('/api/products');
  $('#view').innerHTML=`<h2>Products &amp; Rates</h2><div class="bar"><span class="mut">Sample items are placeholders - load the real rate list here.</span><span class="sp"></span>${has('admin')?'<button class="btn" onclick="prodForm()">+ New product</button>':''}</div>
- ${table([{l:'Code',k:'code'},{l:'Name',k:'name'},{l:'Category',k:'category'},{l:'UOM',k:'uom'},{l:'Rate (Rs)',r:1,f:r=>inr(r.rate)},{l:'GST %',r:1,f:r=>n3(r.gst_pct)},{l:'Kg / rft',r:1,f:r=>n3(r.kg_per_rft)},{l:'Cover width (ft)',r:1,f:r=>n3(r.cover_width_ft)},{l:'Active',f:r=>r.active?'Yes':'No'}],PROD,has('admin'))}`;
+ ${table([{l:'Code',k:'code'},{l:'Name',k:'name'},{l:'Category',k:'category'},{l:'UOM',k:'uom'},{l:'Rate (Rs)',r:1,f:r=>inr(r.rate)},{l:'GST %',r:1,f:r=>n3(r.gst_pct)},{l:'Kg / rft',r:1,f:r=>n3(r.kg_per_rft)},{l:'Cover width (ft)',r:1,f:r=>n3(r.cover_width_ft)},{l:'Coil SW',r:1,f:r=>n3(r.coil_sw)},{l:'Active',f:r=>r.active?'Yes':'No'}],PROD,has('admin'))}`;
  bindRows(PROD,r=>prodForm(r))}
 function prodForm(r){form(r?r.name:'New product',[{k:'code',l:'Code'},{k:'name',l:'Name',wide:1},{k:'category',l:'Category',type:'select',opts:['Sheet','Accessory','Screw','Consumable','Other']},
  {k:'uom',l:'Sell by (UOM)',type:'select',opts:UOMS},{k:'rate',l:'Rate (Rs per UOM)',type:'number',step:'0.01'},{k:'gst_pct',l:'GST %',type:'number',def:18},
- {k:'kg_per_rft',l:'Kg per running ft (for kg pricing)',type:'number',step:'0.0001',def:0},{k:'cover_width_ft',l:'Cover width ft (for sq ft pricing)',type:'number',step:'0.001',def:0},{k:'hsn',l:'HSN'},{k:'active',l:'Active',type:'check'}],r,
+ {k:'kg_per_rft',l:'Kg per running ft (for kg pricing)',type:'number',step:'0.0001',def:0},{k:'cover_width_ft',l:'Cover width ft (for sq ft pricing)',type:'number',step:'0.001',def:0},{k:'coil_sw',l:'Coil SW (job card): 4 for SQM sheets, kg/m for KG items',type:'number',step:'0.001',def:0},{k:'hsn',l:'HSN'},{k:'active',l:'Active',type:'check'}],r,
  async b=>{r?await put('/api/products/'+r.id,b):await post('/api/products',b);closeM();toast('Saved');prod()})}
 
 /* ---------- quotations ---------- */
@@ -203,8 +210,8 @@ async function quote(st=''){const rows=await api('/api/quotes?status='+encodeURI
  $('#view').innerHTML=`<h2>Quotations</h2><div class="bar">${filterBar(Q_ST,st,'quote')}<span class="sp"></span>${has('sales')?'<button class="btn" onclick="quoteForm()">+ New quotation</button>':''}</div>
  ${table([{l:'Quote No',f:r=>esc(r.quote_no)+(r.rev?' R'+r.rev:'')},{l:'Date',k:'quote_date'},{l:'Customer',k:'customer'},{l:'Enquiry',k:'enq_no'},{l:'Valid till',k:'valid_till'},{l:'Total (Rs)',r:1,f:r=>inr(r.total)},{l:'Status',f:r=>pill(r.status)}],rows,1)}`;
  bindRows(rows,r=>quoteView(r.id))}
-function calcLine(l){const p=PROD.find(x=>x.id==l.product_id)||{};const L=+l.length_ft||0,pcs=+l.pcs||0,u=l.uom||p.uom||'nos';let q;
- if(u==='rft'&&L>0)q=L*pcs;else if(u==='kg'&&L>0&&+p.kg_per_rft>0)q=L*pcs*p.kg_per_rft;else if(u==='sqft'&&L>0&&+p.cover_width_ft>0)q=L*pcs*p.cover_width_ft;else q=+l.qty>0?+l.qty:pcs;
+function calcLine(l){const p=PROD.find(x=>x.id==l.product_id)||{};const L=(+l.length_ft||0)+(+l.length_in||0)/12,pcs=+l.pcs||0,u=l.uom||p.uom||'nos',csw=+p.coil_sw||0;let q;
+ if(u==='sqm'&&L>0)q=L*0.305*(csw||4)*pcs;else if(u==='kg'&&L>0&&csw>0)q=L*0.305*csw*pcs;else if(u==='rft'&&L>0)q=L*pcs;else if(u==='kg'&&L>0&&+p.kg_per_rft>0)q=L*pcs*p.kg_per_rft;else if(u==='sqft'&&L>0&&+p.cover_width_ft>0)q=L*pcs*p.cover_width_ft;else q=+l.qty>0?+l.qty:pcs;
  return {q:Math.round(q*1000)/1000,amt:Math.round(q*(+l.rate||0)*100)/100}}
 let QL=[];
 function quoteForm(q,pre={}){QL=q?q.items.map(i=>({...i})):[{}];const h=q||{customer_id:pre.customer_id,enquiry_id:pre.enquiry_id,discount_pct:0,freight:0};
@@ -220,12 +227,12 @@ function quoteForm(q,pre={}){QL=q?q.items.map(i=>({...i})):[{}];const h=q||{cust
  $('#qsave').onclick=async()=>{const b={customer_id:$('#f_customer_id').value,quote_date:$('#f_quote_date').value,valid_till:$('#f_valid_till').value,discount_pct:$('#f_discount_pct').value,freight:$('#f_freight').value,notes:$('#f_notes').value,enquiry_id:h.enquiry_id||null,items:QL};
   if(q)b.terms=$('#f_terms').value;const s=q?await put('/api/quotes/'+q.id,b):await post('/api/quotes',b);toast('Quotation saved');quoteView(s.id);if(location.hash.startsWith('#quote'))quote(window._qSt||'')}}
 function drawLines(){const po=[['','-- product --'],...PROD.filter(p=>p.active).map(p=>[p.id,p.name])];
- $('#qlines').innerHTML=`<tr><th style="width:30%">Product</th><th>Colour</th><th>Length (ft)</th><th>Pcs</th><th>UOM</th><th>Qty</th><th>Rate</th><th>GST%</th><th class="r">Amount</th><th></th></tr>`+QL.map((l,i)=>{const c=calcLine(l);
+ $('#qlines').innerHTML=`<tr><th style="width:30%">Product</th><th>Colour</th><th>Length (ft)</th><th>Inch</th><th>Pcs</th><th>UOM</th><th>Qty</th><th>Rate</th><th>GST%</th><th class="r">Amount</th><th></th></tr>`+QL.map((l,i)=>{const c=calcLine(l);
  return `<tr><td><select onchange="setL(${i},'product_id',this.value,1)">${po.map(([v,t])=>`<option value="${v}" ${v==l.product_id?'selected':''}>${esc(t)}</option>`).join('')}</select>
  <input style="margin-top:3px" placeholder="Description (optional)" value="${esc(l.description||'')}" onchange="setL(${i},'description',this.value)"></td>
- <td><input value="${esc(l.colour||'')}" onchange="setL(${i},'colour',this.value)"></td><td><input type="number" step="0.01" value="${esc(l.length_ft||'')}" oninput="setL(${i},'length_ft',this.value)"></td>
+ <td><input value="${esc(l.colour||'')}" onchange="setL(${i},'colour',this.value)"></td><td><input type="number" step="0.01" value="${esc(l.length_ft||'')}" oninput="setL(${i},'length_ft',this.value)"></td><td><input type="number" step="0.5" style="width:60px" value="${esc(l.length_in||'')}" oninput="setL(${i},'length_in',this.value)"></td>
  <td><input type="number" value="${esc(l.pcs||'')}" oninput="setL(${i},'pcs',this.value)"></td><td><select onchange="setL(${i},'uom',this.value,1)">${UOMS.map(([v,t])=>`<option value="${v}" ${v==(l.uom||'nos')?'selected':''}>${v}</option>`).join('')}</select></td>
- <td><input type="number" step="0.001" value="${esc(l.qty||'')}" id="qty${i}" placeholder="${n3(c.q)}" oninput="setL(${i},'qty',this.value)" title="Auto from length x pcs; type only for nos/box items"></td>
+ <td><input type="number" step="0.001" value="${esc(l.qty||'')}" id="qty${i}" placeholder="${n3(c.q)}" oninput="setL(${i},'qty',this.value)" title="Auto: SQM / KG = (ft + inch/12) x 0.305 x coil SW x pcs (same as job card). Type only for nos/box items"></td>
  <td><input type="number" step="0.01" value="${esc(l.rate??'')}" oninput="setL(${i},'rate',this.value)"></td><td><input type="number" value="${esc(l.gst_pct??18)}" oninput="setL(${i},'gst_pct',this.value)"></td>
  <td class="r" id="amt${i}">${inr(c.amt)}</td><td><button class="btn sm red" onclick="QL.splice(${i},1);drawLines()">x</button></td></tr>`}).join('');drawTot()}
 function setL(i,k,v,redraw){const l=QL[i];l[k]=v;if(k==='product_id'){const p=PROD.find(x=>x.id==v);if(p){l.uom=p.uom;l.rate=p.rate;l.gst_pct=p.gst_pct;l.description=''}}
@@ -257,13 +264,17 @@ async function orderView(id){const o=await api('/api/orders/'+id);
  $('#mbody').innerHTML=`<h3>Sales Order ${esc(o.so_no)} ${pill(o.status)}</h3><div class="mut">${esc(o.customer)} · ${esc(o.so_date)}${o.customer_po?' · PO '+esc(o.customer_po):''}${o.delivery_date?' · delivery '+esc(o.delivery_date):''} · Total Rs ${inr(o.total)} · Advance Rs ${inr(o.advance)}</div>
  ${o.approval_reason?`<div class="warn"><b>Approval needed:</b> ${esc(o.approval_reason)}${o.approved_by_name?`<br>${esc(o.status)} by ${esc(o.approved_by_name)}${o.approval_note?': '+esc(o.approval_note):''}`:''}</div>`:''}
  <div class="sec"><h4>Items</h4>${table([{l:'Item',f:r=>esc(r.description)+(r.colour?' - '+esc(r.colour):'')},{l:'Length',r:1,f:r=>+r.length_ft?n3(r.length_ft):''},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Qty',r:1,f:r=>n3(r.qty)+' '+esc(r.uom)},{l:'Amount',r:1,f:r=>inr(r.amount)},{l:'Cut pcs',r:1,f:r=>n3(r.cut_pcs)},{l:'Dispatched pcs',r:1,f:r=>n3(r.dispatched_pcs)}],o.items)}</div>
- <div class="sec"><h4>Cutting program</h4>${table([{l:'Length (ft)',r:1,f:r=>n3(r.length_ft)},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Coil',k:'coil_no'},{l:'Machine',k:'machine'},{l:'Plan date',k:'plan_date'},{l:'Status',f:r=>pill(r.status)}],o.cutting)}</div>
+ <div class="sec"><h4>Job cards</h4><div id="ojc" class="mut">Loading...</div></div>${o.cutting.length?`<div class="sec"><h4>Cutting program (old)</h4>${table([{l:'Length (ft)',r:1,f:r=>n3(r.length_ft)},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Coil',k:'coil_no'},{l:'Status',f:r=>pill(r.status)}],o.cutting)}</div>`:''}
+ <div class="sec"><h4>Coils &amp; test certificates</h4><div id="otc" class="mut">-</div></div>
  <div class="sec"><h4>Dispatches</h4>${table([{l:'DC No',f:r=>`<a target="_blank" href="/print/dc/${r.id}">${esc(r.dc_no)}</a>`},{l:'Date',k:'dc_date'},{l:'Vehicle',k:'vehicle_no'},{l:'Invoice',k:'invoice_no'},{l:'E-way bill',k:'eway_bill_no'},{l:'Status',f:r=>pill(r.status)}],o.dispatches)}</div>
  <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>
  ${o.status==='Pending Approval'&&has('approver')?`<button class="btn red" onclick="approveO(${o.id},'reject')">Reject</button><button class="btn" onclick="approveO(${o.id},'approve')">Approve</button>`:''}
- ${['Approved','In Production'].includes(o.status)&&has('production')?`<button class="btn ghost" onclick="cutForm(${o.id})">Add cutting line</button><button class="btn ghost" onclick="autoCut(${o.id})">Plan all sheet lines</button>`:''}
+ ${['Approved','In Production','Ready'].includes(o.status)&&has('production','sales')?`<button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'sheet'})">Create job card</button><button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'purlin'})">Create purlin job card</button>`:''}
  ${['Approved','In Production','Ready'].includes(o.status)&&has('dispatch')?`<button class="btn amb" onclick="dispForm(${o.id})">Create dispatch</button>`:''}
- ${o.status==='Dispatched'&&has('sales')?`<button class="btn ghost" onclick="oStatus(${o.id},'Closed')">Close order</button>`:''}</div>`;openM();window._order=o}
+ ${o.status==='Dispatched'&&has('sales')?`<button class="btn ghost" onclick="oStatus(${o.id},'Closed')">Close order</button>`:''}</div>`;openM();window._order=o;
+ const [jcs,tcs]=await Promise.all([api('/api/jobcards?days=0&q='+encodeURIComponent(o.so_no)),api(`/api/orders/${o.id}/coils`)]);const mine=jcs.filter(j=>j.order_id===o.id);
+ $('#ojc').innerHTML=mine.length?table([{l:'Job card',k:'jc_no'},{l:'Date',k:'jc_date'},{l:'Kind',k:'kind'},{l:'SQM',r:1,f:r=>+r.sqm?n3(r.sqm):''},{l:'KG',r:1,f:r=>+r.kg?n3(r.kg):''},{l:'Status',f:r=>pill(r.status)},{l:'',f:r=>`<a class="btn sm ghost" style="text-decoration:none" target="_blank" onclick="event.stopPropagation()" href="/print/jc/${r.id}">Print</a>`}],mine,1):'No job card yet.';bindRowsIn('#ojc',mine,r=>jcView(r.id));
+ $('#otc').innerHTML=tcs.length?tcs.map(k=>`Coil <b>${esc(k.coil_no)}</b> ${esc(k.colour||'')} ${k.thickness?n3(k.thickness)+' mm':''}${k.tc_no?' · TC '+esc(k.tc_no):''} ${k.file_id?`<a target="_blank" href="/api/files/${k.file_id}">Open invoice + TC</a>`:''}`).join('<br>'):'Coils are linked when job card lines are given a coil number.'}
 async function approveO(id,d){const note=prompt(d==='approve'?'Approval note (optional)':'Reason for rejection');if(note===null)return;await post(`/api/orders/${id}/approve`,{decision:d,note});toast('Done');orderView(id);refresh()}
 async function oStatus(id,s){await post(`/api/orders/${id}/status`,{status:s});toast('Updated');orderView(id);refresh()}
 async function autoCut(id){await post(`/api/orders/${id}/cutting`,{auto:true});toast('Cutting lines planned');orderView(id);refresh()}
@@ -299,6 +310,8 @@ function dispForm(id){const o=window._order;const left=o.items.filter(i=>+i.pcs-
 
 /* ---------- SALES: dashboard, leads, visits ---------- */
 const L_ST=['New','Contacted','Visit Planned','Qualified','Converted','Lost'],PRIO=['Hot','Warm','Cold'];
+const PROG=['RETAILER KIT','RETAILER BOARD','WALL PAINTING','RETAILER CERTIFICATE','CALENDARS','BIRTHDAY ANNIVERSARY GIFT','WALL CLOCK','ECP FRAMES','COFFEE MUGS','JSW TSHIRT','JSW KEY CHAINS','CPC 1'];
+const progList=p=>{try{const o=JSON.parse(p||'{}');return Object.keys(o).filter(k=>o[k]&&o[k].toUpperCase()!=='NO').map(k=>k.replace(/\s+/g,' ').toUpperCase()).join(', ')}catch(e){return ''}};
 const CTYPE=['Industrial / Factory','Warehouse / Logistics','PEB / Steel building company','Contractor','Builder / Developer','Fabricator','Dealer / Retailer','Institution / Government','Individual / Residential','Other'];
 const LSRC=['Field visit','Phone call','WhatsApp','Walk-in','Reference','Website','IndiaMART / Online portal','Dealer','Existing customer','Exhibition','Other'];
 const PRODS=['Colour coated roofing sheets','Galvalume / GI sheets','Ridges & flashings','Accessories','Tata self-drilling screws','Tata welding electrodes','Tata grinding wheels','Purlins / structural','Other'];
@@ -507,8 +520,190 @@ function distCharts(rows,days){
  $('#tsum').innerHTML=table([{l:'Salesperson',k:'name'},{l:'Trips',r:1,k:'trips'},{l:'Visits',r:1,k:'visits'},{l:'Distance',r:1,f:p=>`<b>${km(p.km)}</b>`},
   {l:'Odometer km',r:1,f:p=>p.odoTrips?km(p.odo)+` <span class="mut">(${p.odoTrips} trip${p.odoTrips==1?'':'s'})</span>`:''},{l:'Avg km / trip',r:1,f:p=>km(p.km/p.trips)},
   {l:'Km per visit',r:1,f:p=>p.visits?km(p.km/p.visits):'-'},{l:'Time on road',r:1,f:p=>hm(p.hours)}],ps)}
+/* ================= PRODUCTION: job cards, coils, analysis, masters, import ================= */
+const JST=['Open','In Production','Done'];
+const lv=k=>(LISTS[k]||[]).filter(x=>x.active).map(x=>x.value);
+const dl=(id,vals)=>`<datalist id="${id}">${vals.map(v=>`<option value="${esc(v)}">`).join('')}</datalist>`;
+async function jobs(){const st=window._jSt||'',kind=window._jKind||'',days=window._jDays??30,q=window._jQ||'',src=window._jSrc||'';
+ const rows=await api(`/api/jobcards?status=${encodeURIComponent(st)}&kind=${kind}&days=${days}&source=${src}&q=${encodeURIComponent(q)}`);
+ $('#view').innerHTML=`<h2>Job Cards</h2><div class="bar">
+ <select style="width:auto" onchange="window._jSt=this.value;jobs()"><option value="">All statuses</option>${JST.map(x=>`<option ${x===st?'selected':''}>${x}</option>`).join('')}</select>
+ <select style="width:auto" onchange="window._jKind=this.value;jobs()"><option value="">Sheets + purlins</option><option value="sheet" ${kind==='sheet'?'selected':''}>Sheets / accessories</option><option value="purlin" ${kind==='purlin'?'selected':''}>Purlins</option></select>
+ <select style="width:auto" onchange="window._jDays=+this.value;jobs()">${[[1,'Today'],[7,'7 days'],[30,'30 days'],[90,'90 days'],[365,'1 year'],[0,'All']].map(([v,t])=>`<option value="${v}" ${v===days?'selected':''}>${t}</option>`).join('')}</select>
+ <select style="width:auto" onchange="window._jSrc=this.value;jobs()"><option value="">New + imported</option><option value="app" ${src==='app'?'selected':''}>Made in app</option><option value="import" ${src==='import'?'selected':''}>Imported history</option></select>
+ <input style="max-width:220px" placeholder="Job card no / customer" value="${esc(q)}" onchange="window._jQ=this.value;jobs()">
+ <span class="sp"></span>${has('production','sales')?'<button class="btn ghost" onclick="newJC({kind:\'purlin\'})">+ Purlin job card</button><button class="btn" onclick="newJC({kind:\'sheet\'})">+ Job card</button>':''}</div>
+ ${table([{l:'Job card no',f:r=>`<b>${esc(r.jc_no)}</b>`},{l:'Date',f:r=>esc(r.jc_date)+(r.jc_time?'<div class="mut">'+esc(r.jc_time)+'</div>':'')},{l:'Customer',k:'customer'},{l:'Kind',f:r=>r.kind==='purlin'?'Purlin<div class="mut">'+esc(r.section||'')+'</div>':'Sheet'},
+ {l:'SO',k:'so_no'},{l:'Lines',r:1,k:'lines'},{l:'SQM',r:1,f:r=>+r.sqm?n3(Math.round(r.sqm*100)/100):''},{l:'KG',r:1,f:r=>+r.kg?n3(Math.round(r.kg*10)/10):''},{l:'DSR',k:'dsr_name'},{l:'Status',f:r=>pill(r.status)+(r.source==='import'?'<div class="mut">imported</div>':'')},
+ {l:'',f:r=>`<a class="btn sm ghost" style="text-decoration:none" target="_blank" onclick="event.stopPropagation()" href="/print/jc/${r.id}">Print</a>`}],rows,1)}
+ ${rows.length>=500?'<div class="mut" style="margin-top:6px">Showing the latest 500. Narrow the dates or search.</div>':''}`;
+ bindRows(rows,r=>jcView(r.id))}
+let JC=null;
+async function newJC(pre){if(!LISTS.brand)LISTS=await api('/api/lists');
+ if(pre.order_id){const o=window._order;JC={kind:pre.kind,order_id:pre.order_id,customer_id:o.customer_id,customer_name:o.customer,so_no:o.so_no,lines:null,dsr_name:'',status:'Open'};}
+ else JC={kind:pre.kind,lines:[{}],status:'Open'};
+ if(pre.kind==='purlin'&&pre.order_id)JC.lines=[{}];
+ jcEdit()}
+async function jcView(id){const j=await api('/api/jobcards/'+id);const pur=j.kind==='purlin';
+ const lines=pur?table([{l:'#',k:'sl'},{l:'Mark',k:'mark'},{l:'Type',k:'type'},{l:'Length (mm)',r:1,f:r=>n3(r.length_mm)},{l:'Nos',r:1,f:r=>n3(r.nos)},{l:'Weight (kg)',r:1,f:r=>n3(r.qty)},{l:'Remarks',k:'remarks'}],j.lines)
+ :table([{l:'#',k:'sl'},{l:'Brand',k:'brand'},{l:'Thick',f:r=>r.thickness?n3(r.thickness):''},{l:'Colour',k:'colour'},{l:'Type',k:'type'},{l:'Width (m)',f:r=>r.sheet_width?n3(r.sheet_width):''},{l:'Ft',r:1,f:r=>r.length_ft?n3(r.length_ft):''},{l:'In',r:1,f:r=>+r.length_in?n3(r.length_in):''},
+  {l:'Coil SW',r:1,f:r=>r.coil_sw?n3(r.coil_sw):''},{l:'Nos',r:1,f:r=>r.nos?n3(r.nos):''},{l:'Qty',r:1,f:r=>r.qty?n3(r.qty):''},{l:'Unit',k:'unit'},{l:'Remarks',k:'remarks'},{l:'Coil',k:'coil_no'},{l:'Coil in / out (kg)',f:r=>r.coil_in_wt?n3(r.coil_in_wt)+' / '+n3(r.coil_out_wt||0):''}],j.lines);
+ const tq=u=>j.lines.filter(l=>l.unit===u).reduce((a,l)=>a+(+l.qty||0),0);
+ $('#mbody').innerHTML=`<h3>${pur?'Purlin job card':'Job card'} ${esc(j.jc_no)} ${pill(j.status)}</h3><div class="mut">${esc(j.customer||'')} · ${esc(j.jc_date)} ${esc(j.jc_time||'')}${j.so_no?' · SO '+esc(j.so_no):''}${pur&&j.section?' · '+esc(j.section):''}${j.dsr_name?' · DSR '+esc(j.dsr_name):''}${j.source==='import'?' · imported from Excel':''}</div>
+ <div class="sec" style="overflow:auto">${lines}</div>
+ <div class="tot">${tq('SQM')?`<div><span>Total SQM</span><span>${n3(Math.round(tq('SQM')*100)/100)}</span></div>`:''}${tq('KG')?`<div><span>Total KG</span><span>${n3(Math.round(tq('KG')*10)/10)}</span></div>`:''}</div>
+ ${j.remarks?`<div class="sec"><b>Remarks:</b> ${esc(j.remarks)}</div>`:''}<div class="mut">Prepared: ${esc(j.prepared_by||'-')} · Checked: ${esc(j.checked_by||'-')} · Operator: ${esc(j.operator||'-')}</div>
+ <div class="sec"><h4>Attachments (drawings etc.)</h4>${fileList(j.files_list)}${has('production','sales')?fileUpBtn('job_card',j.id,`jcView(${j.id})`):''}</div>
+ <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button><a class="btn ghost" style="text-decoration:none" target="_blank" href="/print/jc/${j.id}">Print job card</a>
+ ${has('admin')?`<button class="btn red" onclick="delJC(${j.id},'${esc(j.jc_no)}')">Delete</button>`:''}
+ ${has('production','sales')?`<button class="btn ghost" onclick="jcEditId(${j.id})">Edit</button>`:''}
+ ${has('production')&&j.status==='Open'?`<button class="btn ghost" onclick="jcStatus(${j.id},'In Production')">Start production</button>`:''}
+ ${has('production')&&j.status!=='Done'?`<button class="btn amb" onclick="jcStatus(${j.id},'Done')">Mark done</button>`:''}</div>`;openM()}
+async function jcStatus(id,st){await put('/api/jobcards/'+id,{status:st});toast('Job card '+st.toLowerCase());jcView(id);if(location.hash==='#jobs')jobs()}
+async function delJC(id,no){if(!confirm('Delete job card '+no+'? This cannot be undone.'))return;await api('/api/jobcards/'+id,{method:'DELETE'});closeM();toast('Deleted');refresh()}
+async function jcEditId(id){const j=await api('/api/jobcards/'+id);JC={...j,lines:j.lines.map(l=>({...l}))};jcEdit()}
+let COILS=[];
+async function jcEdit(){const pur=JC.kind==='purlin';COILS=pur?[]:await api('/api/coils?status=available');if(!LISTS.brand)LISTS=await api('/api/lists');
+ const secs=(LISTS.sections||[]).filter(x=>x.active);if(pur&&!JC.section_id&&secs.length)JC.section_id=secs[0].id;
+ $('#mbody').innerHTML=`<h3>${JC.id?'Edit '+esc(JC.jc_no):(pur?'New purlin job card':'New job card')}${JC.so_no?' · SO '+esc(JC.so_no):''}</h3>
+ <div class="grid"><div><label>Customer</label><select id="j_cust"><option value="">-- type name below if not listed --</option>${CUST.map(c=>`<option value="${c.id}" ${c.id==JC.customer_id?'selected':''}>${esc(c.name)}</option>`).join('')}</select></div>
+ <div><label>or customer name</label><input id="j_cname" value="${esc(JC.customer_id?'':(JC.customer_name||JC.customer||''))}"></div>
+ <div><label>Date</label><input id="j_date" type="date" value="${esc(JC.jc_date||today())}"></div><div><label>Time</label><input id="j_time" value="${esc(JC.jc_time||'')}" placeholder="auto"></div>
+ ${pur?`<div><label>Purlin section</label><select id="j_sec" onchange="JC.section_id=+this.value;jcLines()">${secs.map(x=>`<option value="${x.id}" ${x.id==JC.section_id?'selected':''}>${esc(x.name)} (${n3(x.kg_per_m)} kg/m)</option>`).join('')}</select></div>`:''}
+ <div><label>DSR name</label><input id="j_dsr" value="${esc(JC.dsr_name||'')}"></div><div><label>Prepared by</label><input id="j_prep" value="${esc(JC.prepared_by||ME.name)}"></div>
+ <div><label>Checked by</label><input id="j_chk" value="${esc(JC.checked_by||'')}"></div><div><label>Operator</label><input id="j_op" value="${esc(JC.operator||'')}"></div>
+ <div><label>Status</label><select id="j_st">${JST.map(x=>`<option ${x===(JC.status||'Open')?'selected':''}>${x}</option>`).join('')}</select></div>
+ <div style="grid-column:1/-1"><label>Remarks</label><input id="j_rem" value="${esc(JC.remarks||'')}"></div></div>
+ <div class="sec" style="overflow:auto"><h4>Lines ${JC.lines===null?'<span class="mut">(will be copied from the sales order)</span>':''}</h4><table class="t lines" id="jlines"></table>
+ ${JC.lines!==null?`<button class="btn ghost sm" style="margin-top:6px" onclick="JC.lines.push(jcBlank());jcLines()">+ Add line</button>`:''}<div class="mut" id="jtot" style="margin-top:6px"></div></div>
+ ${dl('dlBrand',lv('brand'))}${dl('dlColour',lv('colour'))}${dl('dlType',lv('type'))}${dl('dlThick',lv('thickness'))}
+ <div class="mfoot"><button class="btn ghost" onclick="closeM()">Cancel</button><button class="btn" id="jsave">Save job card</button></div>`;openM();jcLines();
+ $('#jsave').onclick=async()=>{const b={customer_id:$('#j_cust').value||null,customer_name:$('#j_cust').value?($('#j_cust').selectedOptions[0].text):$('#j_cname').value,jc_date:$('#j_date').value,jc_time:$('#j_time').value,
+  dsr_name:$('#j_dsr').value,prepared_by:$('#j_prep').value,checked_by:$('#j_chk').value,operator:$('#j_op').value,status:$('#j_st').value,remarks:$('#j_rem').value,section_id:pur?JC.section_id:null};
+  if(JC.lines!==null)b.lines=JC.lines;let r;if(JC.id)r=await put('/api/jobcards/'+JC.id,b);else r=await post('/api/jobcards',{...b,kind:JC.kind,order_id:JC.order_id||null});
+  toast('Job card '+r.jc_no+' saved');jcView(r.id);if(location.hash==='#jobs')jobs()}}
+function jcBlank(){const p=JC.lines&&JC.lines.length?JC.lines[JC.lines.length-1]:{};return JC.kind==='purlin'?{type:p.type||'Z'}:{brand:p.brand||'',thickness:p.thickness||'',colour:p.colour||'',type:p.type||'',sheet_width:p.sheet_width||'',unit:p.unit||'SQM',coil_sw:p.coil_sw||'',coil_id:p.coil_id||''}}
+function jcCalc(l){const pur=JC.kind==='purlin';if(l.qty_manual)return +l.qty||0;
+ if(pur){const s=(LISTS.sections||[]).find(x=>x.id==JC.section_id);return (+l.length_mm>0&&s)?Math.round(l.length_mm/1000*s.kg_per_m*(+l.nos||0)*1000)/1000:(+l.qty||0)}
+ const L=(+l.length_ft||0)+(+l.length_in||0)/12,u=(l.unit||'').toUpperCase(),csw=+l.coil_sw||(u==='SQM'?4:0);
+ if((u==='SQM'||u==='KG')&&L>0&&csw>0)return Math.round(L*0.305*csw*(+l.nos||0)*1000)/1000;if(u==='NOS')return +l.nos||0;return +l.qty||0}
+function jcLines(){if(JC.lines===null){$('#jlines').innerHTML='<tr><td class="mut">Order items will be copied into this job card when you save. Open it again to add brand, colour, type, coil and weights.</td></tr>';return}
+ const pur=JC.kind==='purlin',inp=(i,k,w,t='text',extra='')=>`<input ${t==='number'?'type="number" step="any"':''} style="width:${w}px" value="${esc(JC.lines[i][k]??'')}" ${extra} oninput="jcSet(${i},'${k}',this.value)">`;
+ const co=[['','-'],...COILS.map(k=>[k.id,`${k.coil_no} · ${k.colour||''} ${k.thickness?n3(k.thickness):''} · ${n3(Math.round(k.balance_kg))} kg left`])];
+ const head=pur?'<tr><th>#</th><th>Mark</th><th>Type</th><th>Length (mm)</th><th>Nos</th><th>Weight (kg)</th><th>Remarks</th><th></th></tr>'
+ :'<tr><th>#</th><th>Brand</th><th>Thick</th><th>Colour</th><th>Type</th><th>Width (m)</th><th>Ft</th><th>In</th><th>Coil SW</th><th>Nos</th><th>Qty</th><th>Unit</th><th>Remarks</th><th>Coil</th><th>Coil in kg</th><th>Coil out kg</th><th></th></tr>';
+ $('#jlines').innerHTML=head+JC.lines.map((l,i)=>{const q=jcCalc(l);return pur?`<tr><td>${i+1}</td><td>${inp(i,'mark',70)}</td><td><select onchange="jcSet(${i},'type',this.value)">${['Z','C'].map(x=>`<option ${x===(l.type||'Z')?'selected':''}>${x}</option>`).join('')}</select></td>
+ <td>${inp(i,'length_mm',90,'number')}</td><td>${inp(i,'nos',60,'number')}</td><td><input type="number" step="any" style="width:90px" id="jq${i}" value="${l.qty_manual?esc(l.qty):''}" placeholder="${n3(q)}" oninput="jcQty(${i},this.value)"></td><td>${inp(i,'remarks',140)}</td>
+ <td><button class="btn sm red" onclick="JC.lines.splice(${i},1);jcLines()">x</button></td></tr>`
+ :`<tr><td>${i+1}</td><td>${inp(i,'brand',110,'text','list="dlBrand"')}</td><td>${inp(i,'thickness',62,'text','list="dlThick"')}</td><td>${inp(i,'colour',62,'text','list="dlColour"')}</td><td>${inp(i,'type',120,'text','list="dlType"')}</td>
+ <td>${inp(i,'sheet_width',55,'number')}</td><td>${inp(i,'length_ft',50,'number')}</td><td>${inp(i,'length_in',45,'number')}</td><td>${inp(i,'coil_sw',50,'number','placeholder="4"')}</td><td>${inp(i,'nos',50,'number')}</td>
+ <td><input type="number" step="any" style="width:75px" id="jq${i}" value="${l.qty_manual?esc(l.qty):''}" placeholder="${n3(q)}" oninput="jcQty(${i},this.value)"></td>
+ <td><select style="min-width:78px" onchange="jcSet(${i},'unit',this.value)">${lv('unit').concat(lv('unit').includes(l.unit)||!l.unit?[]:[l.unit]).map(x=>`<option ${x===(l.unit||'SQM')?'selected':''}>${esc(x)}</option>`).join('')}</select></td><td>${inp(i,'remarks',110)}</td>
+ <td><select style="width:150px" onchange="jcSet(${i},'coil_id',this.value)">${co.concat(l.coil_id&&!COILS.find(k=>k.id==l.coil_id)?[[l.coil_id,l.coil_no||'coil']]:[]).map(([v,t])=>`<option value="${v}" ${String(v)===String(l.coil_id??'')?'selected':''}>${esc(t)}</option>`).join('')}</select></td>
+ <td>${inp(i,'coil_in_wt',70,'number')}</td><td>${inp(i,'coil_out_wt',70,'number')}</td><td><button class="btn sm red" onclick="JC.lines.splice(${i},1);jcLines()">x</button></td></tr>`}).join('');jcTot()}
+function jcSet(i,k,v){JC.lines[i][k]=v;if(k==='unit'&&v==='SQM'&&!JC.lines[i].coil_sw)JC.lines[i].coil_sw=4;const q=$('#jq'+i);if(q&&!JC.lines[i].qty_manual)q.placeholder=n3(jcCalc(JC.lines[i]));jcTot()}
+function jcQty(i,v){const l=JC.lines[i];if(v===''){l.qty_manual=false;l.qty=''}else{l.qty_manual=true;l.qty=v}jcTot()}
+function jcTot(){const t={};JC.lines.forEach(l=>{const u=JC.kind==='purlin'?'KG':(l.unit||'');t[u]=(t[u]||0)+jcCalc(l)});const used=JC.lines.reduce((a,l)=>a+Math.max(0,(+l.coil_in_wt||0)-(+l.coil_out_wt||0)),0);
+ $('#jtot').innerHTML=Object.entries(t).filter(([u,v])=>v).map(([u,v])=>`Total ${esc(u)}: <b>${n3(Math.round(v*100)/100)}</b>`).join(' · ')+(used?` · Coil used: <b>${n3(Math.round(used*10)/10)} kg</b>`:'')+(JC.kind!=='purlin'?' <span class="mut">· Qty = (ft + in/12) × 0.305 × coil SW × nos. Type a qty to override.</span>':' <span class="mut">· Weight = length/1000 × kg per m × nos. Type a weight to override.</span>')}
+/* files */
+const fsz=b=>b>1e6?(b/1e6).toFixed(1)+' MB':Math.round(b/1e3)+' KB';
+function fileList(fs){return fs&&fs.length?fs.map(f=>`<div>📄 <a target="_blank" href="/api/files/${f.id}/${encodeURIComponent(f.name)}">${esc(f.name)}</a> <span class="mut">${fsz(f.size)}</span></div>`).join(''):'<div class="mut">No files.</div>'}
+function fileUpBtn(ot,oid,after){return `<label class="btn ghost sm" style="display:inline-block;margin-top:6px;cursor:pointer">+ Attach PDF / photo<input type="file" accept="application/pdf,image/*" style="display:none" onchange="upFile(this,'${ot}',${oid},()=>{${after}})"></label>`}
+async function upFile(inp,ot,oid,done){const f=inp.files[0];if(!f)return;if(f.size>4e6)return toast('File is larger than 4 MB - compress or split it',1);
+ const r=await fetch(`/api/files?owner_type=${ot}&owner_id=${oid}&name=${encodeURIComponent(f.name)}`,{method:'POST',headers:{'Content-Type':f.type||'application/octet-stream'},body:f,credentials:'same-origin'});
+ const j=await r.json().catch(()=>({}));if(!r.ok)return toast(j.detail||'Upload failed',1);toast('Attached');done()}
+/* coils */
+const CST=['In stock','In use','Consumed','Closed'];
+async function coils(){const st=window._kSt??'available';const rows=await api('/api/coils?status='+encodeURIComponent(st));
+ const kg=rows.reduce((a,r)=>a+(+r.balance_kg||0),0);
+ $('#view').innerHTML=`<h2>Coil Stock</h2><div class="bar"><select style="width:auto" onchange="window._kSt=this.value;coils()"><option value="available" ${st==='available'?'selected':''}>Available (in stock + in use)</option><option value="" ${st===''?'selected':''}>All coils</option>${CST.map(x=>`<option ${x===st?'selected':''}>${x}</option>`).join('')}</select>
+ <input style="max-width:220px" placeholder="Search coil / invoice / colour" oninput="coilFilter(this.value)"><span class="sp"></span><span class="mut">${rows.length} coils · <b>${n3(Math.round(kg/100)/10)} MT</b> balance</span>
+ ${has('purchase','production')?'<button class="btn" onclick="coilForm()">+ Coil inward</button>':''}</div><div id="klist"></div>
+ <div class="mut" style="margin-top:8px">Balance = coil weight − (coil in − coil out) weights entered on job cards. Each coil keeps its JSW invoice and test certificate.</div>`;window._coils=rows;coilFilter('')}
+function coilFilter(q){q=q.toLowerCase();const rows=window._coils.filter(r=>[r.coil_no,r.invoice_no,r.colour,r.brand,r.tc_no,r.heat_no].join(' ').toLowerCase().includes(q));
+ $('#klist').innerHTML=table([{l:'Coil no',f:r=>`<b>${esc(r.coil_no)}</b><div class="mut">${esc(r.brand||'')}</div>`},{l:'Size',f:r=>`${r.thickness?n3(r.thickness):''} × ${r.width_mm?n3(r.width_mm):''}`},{l:'Colour',k:'colour'},
+ {l:'Invoice',f:r=>esc(r.invoice_no||'')+'<div class="mut">'+esc(r.invoice_date||'')+'</div>'},{l:'Weight (kg)',r:1,f:r=>n3(r.weight_kg)},{l:'Used (kg)',r:1,f:r=>+r.used_kg?n3(Math.round(r.used_kg*10)/10):''},{l:'Balance (kg)',r:1,f:r=>`<b>${n3(r.balance_kg)}</b>`},
+ {l:'Rate / MT',r:1,f:r=>r.rate_pmt?inr(r.rate_pmt):''},{l:'Status',f:r=>pill(r.status)},{l:'TC',f:r=>r.files?`<a target="_blank" onclick="event.stopPropagation()" href="/api/files/${r.file_id}">Invoice + TC</a>`:'<span class="mut">none</span>'}],rows,1);bindRowsIn('#klist',rows,r=>coilView(r.id))}
+const COILF=[{type:'section',l:'Coil'},{k:'coil_no',l:'Coil / batch no',req:1},{k:'brand',l:'Brand (e.g. COLOURON+)'},{k:'product',l:'Product description',wide:1},{k:'thickness',l:'Thickness (mm)',type:'number',step:'0.01'},{k:'width_mm',l:'Width (mm)',type:'number',def:1220},
+ {k:'colour',l:'Colour'},{k:'weight_mt',l:'Net weight (MT)',type:'number',step:'0.001',req:1},{k:'grade',l:'Grade (e.g. YS 550)'},{k:'coating_gsm',l:'Coating (g/m²)',type:'number'},
+ {type:'section',l:'Invoice'},{k:'supplier',l:'Supplier',def:'JSW Steel Ltd'},{k:'works',l:'Works / depot'},{k:'invoice_no',l:'Invoice no'},{k:'invoice_date',l:'Invoice date',type:'date'},{k:'rate_pmt',l:'Basic rate per MT (Rs)',type:'number',step:'0.01'},{k:'truck_no',l:'Truck no'},
+ {type:'section',l:'Test certificate'},{k:'tc_no',l:'TC no'},{k:'heat_no',l:'Heat no'},{k:'location',l:'Stock location'},{k:'remarks',l:'Remarks',wide:1}];
+function coilForm(r){form(r?'Edit coil '+r.coil_no:'Coil inward',r?COILF.concat([{k:'closed',l:'Closed (scrap / returned / fully used)',type:'check',def:false}]):COILF,r,async b=>{const s=r?await put('/api/coils/'+r.id,b):await post('/api/coils',b);closeM();toast('Coil saved');coils();coilView(s.id)},
+ r?'':'<div class="mut" style="margin-top:8px">After saving, attach the JSW invoice + test certificate PDF on the coil page.</div>')}
+async function coilView(id){const k=await api('/api/coils/'+id);const row=(a,b)=>b?`<div><span class="mut">${a}</span><br>${esc(b)}</div>`:'';
+ $('#mbody').innerHTML=`<h3>Coil ${esc(k.coil_no)} ${pill(k.status)}</h3><div class="mut">${esc(k.product||'')}</div>
+ <div class="kpis" style="margin-top:12px"><div class="kpi">Weight<b>${n3(k.weight_kg)} kg</b></div><div class="kpi">Used<b>${n3(Math.round(k.used_kg*10)/10)} kg</b></div><div class="kpi a">Balance<b>${n3(k.balance_kg)} kg</b></div><div class="kpi">Job cards<b>${k.job_cards}</b></div></div>
+ <div class="grid">${row('Brand',k.brand)}${row('Size',(k.thickness?n3(k.thickness)+' mm':'')+(k.width_mm?' × '+n3(k.width_mm)+' mm':''))}${row('Colour',k.colour)}${row('Grade',k.grade)}${row('Coating',k.coating_gsm?k.coating_gsm+' g/m²':'')}
+ ${row('Supplier',[k.supplier,k.works].filter(Boolean).join(' · '))}${row('Invoice',[k.invoice_no,k.invoice_date].filter(Boolean).join(' · '))}${row('Rate / MT',k.rate_pmt?'Rs '+inr(k.rate_pmt):'')}${row('Truck',k.truck_no)}${row('TC no',k.tc_no)}${row('Heat no',k.heat_no)}${row('Location',k.location)}${row('Remarks',k.remarks)}</div>
+ <div class="sec"><h4>Invoice &amp; test certificate</h4>${fileList(k.files_list)}${has('purchase','production')?fileUpBtn('coil',k.id,`coilView(${k.id})`):''}</div>
+ <div class="sec"><h4>Used in job cards</h4>${table([{l:'Job card',k:'jc_no'},{l:'Date',k:'jc_date'},{l:'Customer',k:'customer'},{l:'Type',k:'type'},{l:'Qty',r:1,f:r=>r.qty?n3(r.qty)+' '+esc(r.unit||''):''},{l:'Coil in / out (kg)',r:1,f:r=>r.coil_in_wt?n3(r.coil_in_wt)+' / '+n3(r.coil_out_wt||0):''}],k.usage,1)}</div>
+ <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>${has('admin')&&!k.job_cards?`<button class="btn red" onclick="delCoil(${k.id},'${esc(k.coil_no)}')">Delete</button>`:''}${has('purchase','production')?`<button class="btn ghost" onclick='coilForm(${JSON.stringify(k).replace(/'/g,"&#39;")})'>Edit</button>`:''}</div>`;openM();
+ bindRowsIn('#mbody .sec:last-of-type',k.usage,r=>jcView(r.job_card_id))}
+async function delCoil(id,no){if(!confirm('Delete coil '+no+'?'))return;await api('/api/coils/'+id,{method:'DELETE'});closeM();toast('Coil deleted');coils()}
+/* analysis */
+const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function vbars(data,unit){const W=560,H=220,L=50,R=8,T=14,B=26,pw=W-L-R,ph=H-T-B,mx=niceMax(Math.max(1,...data.map(d=>d.v))),slot=pw/data.length,bw=Math.min(30,slot*.62);let g='';
+ for(let i=0;i<=4;i++){const y=T+ph-ph*i/4;g+=`<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="${CH_GRID}"/><text x="${L-6}" y="${y+4}" text-anchor="end" font-size="10" fill="${CH_MUT}">${Math.round(mx*i/4).toLocaleString('en-IN')}</text>`}
+ data.forEach((d,i)=>{const h=d.v>0?Math.max(2,ph*d.v/mx):0,x=L+slot*i+(slot-bw)/2,y=T+ph-h,r=Math.min(4,h,bw/2);
+  if(h)g+=`<path d="M${x},${T+ph}V${y+r}q0,-${r} ${r},-${r}H${x+bw-r}q${r},0 ${r},${r}V${T+ph}Z" fill="${CH_BAR}"/>`;
+  g+=`<rect x="${L+slot*i}" y="${T}" width="${slot}" height="${ph}" fill="transparent" data-tip="${esc('<b>'+d.k+'</b><br>'+Math.round(d.v).toLocaleString('en-IN')+' '+unit+(d.x?'<br>'+d.x:''))}"/><text x="${x+bw/2}" y="${H-B+15}" text-anchor="middle" font-size="10" fill="${CH_MUT}">${esc(d.k)}</text>`});
+ return `<svg viewBox="0 0 ${W} ${H}" width="100%">${g}<line x1="${L}" x2="${W-R}" y1="${T+ph}" y2="${T+ph}" stroke="#c9d0d6"/></svg>`}
+function hbars(data,unit){const rh=26,PL=120,PR=80,W=560,H=data.length*rh+6,pw=W-PL-PR,mx=Math.max(1,...data.map(d=>d.v));let g='';
+ data.forEach((d,i)=>{const y=4+i*rh,w=d.v>0?Math.max(2,pw*d.v/mx):0,bh=15,r=Math.min(4,w);
+  g+=`<text x="${PL-8}" y="${y+bh/2+4}" text-anchor="end" font-size="11" fill="${CH_INK}">${esc(String(d.k).slice(0,18))}</text>`;
+  if(w)g+=`<path d="M${PL},${y}H${PL+w-r}q${r},0 ${r},${r}V${y+bh-r}q0,${r} -${r},${r}H${PL}Z" fill="${CH_BAR}"/>`;
+  g+=`<text x="${PL+w+6}" y="${y+bh/2+4}" font-size="11" fill="${CH_INK}">${Math.round(d.v).toLocaleString('en-IN')} ${unit}</text><rect x="0" y="${y-4}" width="${W}" height="${rh}" fill="transparent" data-tip="${esc('<b>'+d.k+'</b><br>'+Math.round(d.v).toLocaleString('en-IN')+' '+unit)}"/>`});
+ return `<svg viewBox="0 0 ${W} ${H}" width="100%"><line x1="${PL}" x2="${PL}" y1="0" y2="${H}" stroke="#c9d0d6"/>${g}</svg>`}
+async function panal(){const y=window._aY||new Date().getFullYear();const d=await api('/api/production/analysis?year='+y);const s=d.summary;const k=(l,v,a)=>`<div class="kpi ${a?'a':''}">${l}<b>${v}</b></div>`;
+ const mon=MON.map((m,i)=>{const r=d.monthly.find(x=>x.m===i+1)||{};return {k:m,sqm:+r.sqm||0,kg:+r.kg||0,cards:r.cards||0}});
+ $('#view').innerHTML=`<h2>Production Analysis</h2><div class="bar"><select style="width:auto" onchange="window._aY=+this.value;panal()">${(d.years.length?d.years:[y]).map(v=>`<option ${v===d.year?'selected':''}>${v}</option>`).join('')}</select><span class="sp"></span><span class="mut">From job cards (imported history + new)</span></div>
+ <div class="kpis">${k('Job cards',(+s.cards).toLocaleString('en-IN'))}${k('Lines',(+s.lines).toLocaleString('en-IN'))}${k('Sheets (SQM)',Math.round(s.sqm).toLocaleString('en-IN'),1)}${k('Accessories / KG items',Math.round(s.kg).toLocaleString('en-IN')+' kg')}${k('Customers',s.customers)}</div>
+ <div class="charts"><div class="card cbox"><div class="ctitle">Sheet production by month</div><div class="csub">SQM</div>${vbars(mon.map(m=>({k:m.k,v:m.sqm,x:m.cards+' job cards'})),'SQM')}</div>
+ <div class="card cbox"><div class="ctitle">KG items by month</div><div class="csub">kg (flashings, ridges, gutters and other KG lines)</div>${vbars(mon.map(m=>({k:m.k,v:m.kg,x:m.cards+' job cards'})),'kg')}</div>
+ <div class="card cbox"><div class="ctitle">Top colours</div><div class="csub">SQM</div>${hbars(d.colours.filter(x=>x.k!=='-'&&+x.v>0).map(x=>({k:x.k,v:+x.v})),'SQM')}</div>
+ <div class="card cbox"><div class="ctitle">Thickness mix</div><div class="csub">SQM by thickness (mm)</div>${hbars(d.thickness.filter(x=>x.k!=='-'&&+x.v>0).map(x=>({k:x.k,v:+x.v})),'SQM')}</div></div>
+ <div class="sec"><h4>Top customers</h4>${table([{l:'Customer',k:'k'},{l:'Job cards',r:1,k:'cards'},{l:'SQM',r:1,f:r=>Math.round(r.sqm).toLocaleString('en-IN')},{l:'KG',r:1,f:r=>Math.round(r.kg).toLocaleString('en-IN')}],d.customers)}</div>
+ <div class="charts"><div class="sec"><h4>Types</h4>${table([{l:'Type',k:'k'},{l:'Lines',r:1,k:'n'},{l:'SQM',r:1,f:r=>Math.round(r.sqm).toLocaleString('en-IN')},{l:'KG',r:1,f:r=>Math.round(r.kg).toLocaleString('en-IN')}],d.types)}</div>
+ <div class="sec"><h4>Brands</h4>${table([{l:'Brand',k:'k'},{l:'Lines',r:1,k:'n'},{l:'SQM',r:1,f:r=>Math.round(r.sqm).toLocaleString('en-IN')},{l:'KG',r:1,f:r=>Math.round(r.kg).toLocaleString('en-IN')}],d.brands)}</div></div>`;
+ document.querySelectorAll('#view svg').forEach(chHover)}
+/* masters */
+async function masters(){LISTS=await api('/api/lists');const names={brand:'Brands',colour:'Colour codes',type:'Types (profile, crimp, flashings...)',thickness:'Thickness (mm)',unit:'Units'};
+ $('#view').innerHTML=`<h2>Masters</h2><div class="mut" style="margin-bottom:12px">These lists fill the drop-downs on job cards. Click a value to switch it off / on.</div>
+ ${Object.keys(names).map(k=>`<div class="card" style="margin-bottom:12px"><div class="bar"><b>${names[k]}</b><span class="sp"></span><input id="nv_${k}" style="max-width:220px" placeholder="Add value"><button class="btn sm" onclick="addLV('${k}')">Add</button></div>
+ <div class="chips">${(LISTS[k]||[]).map(x=>`<span class="chipv ${x.active?'':'off'}" onclick="togLV(${x.id},${!x.active})">${esc(x.value)}</span>`).join('')||'<span class="mut">Empty - run Import Data or add values.</span>'}</div></div>`).join('')}
+ <div class="card"><div class="bar"><b>Purlin sections</b><span class="sp"></span><button class="btn sm" onclick="secForm()">+ Section</button></div>
+ ${table([{l:'Section',k:'name'},{l:'Type',k:'ptype'},{l:'Thickness',r:1,f:r=>n3(r.thickness)},{l:'GSM',r:1,k:'gsm'},{l:'Kg per metre',r:1,f:r=>n3(r.kg_per_m)},{l:'Active',f:r=>r.active?'Yes':'No'}],LISTS.sections||[],1)}
+ <div class="mut" style="margin-top:6px">Purlin weight = length (mm) / 1000 × kg per metre × nos. Values were checked against the Kotech, Vijaya Lakshmi and Chittibabu order sheets.</div></div>`;
+ bindRowsIn('#view .card:last-child',LISTS.sections||[],r=>secForm(r))}
+async function addLV(k){const v=$('#nv_'+k).value.trim();if(!v)return;await post('/api/lists',{list:k,value:v});toast('Added');masters()}
+async function togLV(id,on){await put('/api/lists/'+id,{active:on});masters()}
+function secForm(r){form(r?r.name:'New purlin section',[{k:'name',l:'Section name (e.g. Z 200x65x20 x 2.0 mm)',wide:1},{k:'ptype',l:'Type',type:'select',opts:['Z','C']},{k:'thickness',l:'Thickness (mm)',type:'number',step:'0.1'},{k:'gsm',l:'Zinc coating (GSM)',type:'number',def:120},{k:'kg_per_m',l:'Kg per metre',type:'number',step:'0.001'},{k:'active',l:'Active',type:'check'}],r,
+ async b=>{r?await put('/api/sections/'+r.id,b):await post('/api/sections',b);closeM();toast('Saved');masters()})}
+/* import */
+async function importer(){const s=await api('/api/admin/import-status');
+ $('#view').innerHTML=`<h2>Import Data</h2><div class="card"><p style="margin-top:0">Upload <b>crayon_import.json</b> (prepared from RETAIL_MASTER_2.xlsx, the purlin order sheets and the JSW invoices + test certificates). It loads:</p>
+ <ul class="mut" style="line-height:1.7"><li>Masters: brands, colour codes, types, thickness, units, purlin sections</li><li>Retailers as customers (with JSW programme), potential retailers and fabricators as leads</li>
+ <li>Production job cards 2023 – Sept 2026 (history, marked Done)</li><li>41 JSW coils with invoice + test certificate PDFs</li><li>Purlin job cards for Kotech, Vijaya Lakshmi Traders and Chittibabu with their drawings</li></ul>
+ <p class="mut">Safe to run again - records that already exist are skipped.</p>
+ <input type="file" id="impf" accept=".json" style="max-width:360px"> <button class="btn" onclick="runImport()">Start import</button>
+ <div id="implog" style="margin-top:12px;font-family:monospace;font-size:12px;white-space:pre-line"></div></div>
+ <div class="sec"></div>`;
+ $('#view .sec').innerHTML='<h4>Current counts</h4>'+table([{l:'Table',k:'k'},{l:'Rows',r:1,f:r=>(+r.v).toLocaleString('en-IN')}],Object.entries(s.counts).map(([k,v])=>({k,v})))+
+  (s.log.length?'<h4 style="margin-top:14px">Import log</h4>'+table([{l:'Step',k:'key'},{l:'Result',k:'info'},{l:'When',f:r=>new Date(r.done_at).toLocaleString('en-IN')}],s.log):'')}
+async function runImport(){const f=$('#impf').files[0];if(!f)return toast('Choose crayon_import.json',1);const log=m=>{$('#implog').textContent+=m+'\n'};$('#implog').textContent='';
+ let d;try{d=JSON.parse(await f.text())}catch(e){return toast('Not a valid import file',1)}
+ const send=async(sec,items,tag)=>post('/api/admin/import/'+sec,{items,tag});
+ try{log('Masters...');await send('lists',d.lists,'lists');await send('sections',d.sections,'purlin sections');
+  log('Customers ('+d.customers.length+')...');let r=await send('customers',d.customers,'customers (retailers)');log('  new: '+r.new);
+  let n=0;for(let i=0;i<d.leads.length;i+=200){r=await send('leads',d.leads.slice(i,i+200),'leads');n+=r.new;log('  leads '+Math.min(i+200,d.leads.length)+'/'+d.leads.length)}log('Leads new: '+n);
+  n=0;for(let i=0;i<d.cards.length;i+=150){r=await send('cards',d.cards.slice(i,i+150),'job cards history');n+=r.new;if(i%1500===0||i+150>=d.cards.length)log('  job cards '+Math.min(i+150,d.cards.length)+'/'+d.cards.length)}log('Job cards new: '+n);
+  log('Coils ('+d.coils.length+')...');r=await send('coils',d.coils,'JSW coils');log('  new: '+r.new);const ids=r.ids;
+  log('Purlin job cards...');const pj=await send('purlin_jobs',d.purlin_jobs,'purlin jobs');
+  const own={};d.coils.forEach(c=>{(own[c.doc]=own[c.doc]||[]).push(['coil',ids[c.coil_no]])});d.purlin_jobs.forEach((p,i)=>{(own[p.doc]=own[p.doc]||[]).push(['job_card',pj.ids[i]])});
+  for(const doc of d.docs){if(!own[doc.key])continue;await send('docs',[{name:doc.name,b64:doc.b64,owners:own[doc.key]}],'documents');log('  attached '+doc.name)}
+  LISTS=await api('/api/lists');CUST=await api('/api/customers');log('Done.');toast('Import finished');setTimeout(importer,1500)}catch(e){log('Stopped: '+e.message+' - fix and run again (already imported rows are skipped).')}}
 /* ---------- users & settings ---------- */
-const ROLES='admin, sales, approver, production, dispatch';
+const ROLES='admin, sales, approver, production, purchase, dispatch';
 async function users(){USERS=await api('/api/users');
  $('#view').innerHTML=`<h2>Users</h2><div class="bar"><span class="mut">Roles: ${ROLES} (comma separated, a user can have more than one)</span><span class="sp"></span><button class="btn" onclick="userForm()">+ New user</button></div>
  ${table([{l:'Name',k:'name'},{l:'Email',k:'email'},{l:'Mobile',k:'mobile'},{l:'Roles',k:'roles'},{l:'Active',f:r=>r.active?'Yes':'No'},{l:'',f:r=>`<button class="btn sm ghost" onclick="event.stopPropagation();trackSetup(${r.id})">Tracking setup</button>`}],USERS,1)}`;bindRows(USERS,r=>userForm(r))}

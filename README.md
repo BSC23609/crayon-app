@@ -49,3 +49,11 @@ vercel.json         routing for Vercel
 - Push invoices to Tally.
 - Generate e-way bills through a GST provider. Until then, the e-way bill number is typed in by hand.
 - Add a tile on the group app hub.
+
+## Production (build C14)
+- **Job Cards** (Production → Job Cards): Crayon format `CRS / dd / mm / yyyy / nnn` (numbering restarts every day). Created from a Sales Order or standalone. Sheet lines follow the Excel formula: qty = (ft + in/12) × 0.305 × coil SW × nos (SQM uses coil SW 4 = 1.22 m coil; KG uses kg per metre). Coil in / out weight per line reduces the coil balance. Print layout matches the paper job card.
+- **Purlin job cards**: choose a section (Masters → Purlin sections); weight = length mm / 1000 × kg/m × nos. Customer drawings are attached as PDFs.
+- **Coil Stock**: every JSW coil with invoice, rate, grade, TC no and the invoice + test certificate PDF. Balance updates from job cards. The delivery challan lists the coils / TCs used for that order.
+- **Production Analysis**: monthly SQM and KG, colours, thickness, types, brands, top customers (history 2023 – Sept 2026 imported from RETAIL_MASTER_2.xlsx).
+- **Admin → Import Data**: upload `crayon_import.json` once (safe to repeat).
+- New role: `purchase` (coil inward).

@@ -2,7 +2,7 @@
 FastAPI + Neon Postgres, deployed on Vercel.
 Flow: Enquiry -> Quotation -> Sales Order (approval) -> Cutting Program -> Dispatch
 """
-import os, re, math, hmac, urllib.error, hashlib, time, json, secrets, datetime as dt, html, urllib.request, urllib.parse
+import os, re, math, base64, hmac, urllib.error, hashlib, time, json, secrets, datetime as dt, html, urllib.request, urllib.parse
 from pathlib import Path
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C13"
+BUILD = "C14"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -27,36 +27,6 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS password_resets (
   id SERIAL PRIMARY KEY, user_id INT REFERENCES users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL, attempts INT DEFAULT 0, used BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT now());
-CREATE TABLE IF NOT EXISTS leads (
-  id SERIAL PRIMARY KEY, lead_no TEXT UNIQUE, lead_date DATE DEFAULT CURRENT_DATE, company TEXT NOT NULL,
-  contact_person TEXT, designation TEXT, mobile TEXT, alt_mobile TEXT, email TEXT, gstin TEXT,
-  address TEXT, area TEXT, city TEXT, district TEXT, pincode TEXT,
-  customer_type TEXT, source TEXT, referred_by TEXT, products TEXT, requirement TEXT, application TEXT,
-  approx_qty TEXT, expected_value NUMERIC(14,2) DEFAULT 0, expected_close DATE, competitor TEXT,
-  priority TEXT DEFAULT 'Warm', status TEXT DEFAULT 'New', owner_id INT REFERENCES users(id), next_follow_up DATE,
-  lost_reason TEXT, remarks TEXT, customer_id INT REFERENCES customers(id), enquiry_id INT REFERENCES enquiries(id),
-  created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
-CREATE TABLE IF NOT EXISTS visits (
-  id SERIAL PRIMARY KEY, visit_no TEXT UNIQUE, visit_date DATE DEFAULT CURRENT_DATE, check_in TIMESTAMPTZ DEFAULT now(),
-  lead_id INT REFERENCES leads(id), customer_id INT REFERENCES customers(id), party_name TEXT,
-  visit_type TEXT, purpose TEXT, location TEXT, latitude NUMERIC(10,6), longitude NUMERIC(10,6),
-  person_met TEXT, person_designation TEXT, person_mobile TEXT, discussion TEXT, outcome TEXT,
-  order_potential NUMERIC(14,2) DEFAULT 0, next_action TEXT, next_follow_up DATE, photo TEXT,
-  user_id INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
-CREATE TABLE IF NOT EXISTS trips (
-  id SERIAL PRIMARY KEY, trip_no TEXT UNIQUE, user_id INT REFERENCES users(id), trip_date DATE DEFAULT CURRENT_DATE,
-  started_at TIMESTAMPTZ DEFAULT now(), start_lat NUMERIC(10,6), start_lng NUMERIC(10,6), start_place TEXT, start_odo NUMERIC(10,1),
-  ended_at TIMESTAMPTZ, end_lat NUMERIC(10,6), end_lng NUMERIC(10,6), end_place TEXT, end_odo NUMERIC(10,1),
-  gps_km NUMERIC(10,2) DEFAULT 0, vehicle TEXT, status TEXT DEFAULT 'Active', remarks TEXT);
-CREATE TABLE IF NOT EXISTS trip_points (
-  id SERIAL PRIMARY KEY, trip_id INT REFERENCES trips(id) ON DELETE CASCADE, ts TIMESTAMPTZ DEFAULT now(),
-  lat NUMERIC(10,6) NOT NULL, lng NUMERIC(10,6) NOT NULL, accuracy NUMERIC(8,1), kind TEXT DEFAULT 'track',
-  visit_id INT REFERENCES visits(id), label TEXT);
-CREATE INDEX IF NOT EXISTS trip_points_trip ON trip_points(trip_id, ts);
-ALTER TABLE users ADD COLUMN IF NOT EXISTS track_token TEXT;
-ALTER TABLE trips ADD COLUMN IF NOT EXISTS road_km NUMERIC(10,2);
-ALTER TABLE trips ADD COLUMN IF NOT EXISTS road_km_at TIMESTAMPTZ;
-ALTER TABLE trips ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'app';
 CREATE TABLE IF NOT EXISTS counters (key TEXT PRIMARY KEY, val INT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, val TEXT);
 CREATE TABLE IF NOT EXISTS customers (
@@ -107,6 +77,72 @@ CREATE TABLE IF NOT EXISTS dispatches (
 CREATE TABLE IF NOT EXISTS dispatch_items (
   id SERIAL PRIMARY KEY, dispatch_id INT REFERENCES dispatches(id) ON DELETE CASCADE,
   order_item_id INT REFERENCES order_items(id), pcs NUMERIC(10,2), qty NUMERIC(14,3));
+CREATE TABLE IF NOT EXISTS leads (
+  id SERIAL PRIMARY KEY, lead_no TEXT UNIQUE, lead_date DATE DEFAULT CURRENT_DATE, company TEXT NOT NULL,
+  contact_person TEXT, designation TEXT, mobile TEXT, alt_mobile TEXT, email TEXT, gstin TEXT,
+  address TEXT, area TEXT, city TEXT, district TEXT, pincode TEXT,
+  customer_type TEXT, source TEXT, referred_by TEXT, products TEXT, requirement TEXT, application TEXT,
+  approx_qty TEXT, expected_value NUMERIC(14,2) DEFAULT 0, expected_close DATE, competitor TEXT,
+  priority TEXT DEFAULT 'Warm', status TEXT DEFAULT 'New', owner_id INT REFERENCES users(id), next_follow_up DATE,
+  lost_reason TEXT, remarks TEXT, customer_id INT REFERENCES customers(id), enquiry_id INT REFERENCES enquiries(id),
+  created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS visits (
+  id SERIAL PRIMARY KEY, visit_no TEXT UNIQUE, visit_date DATE DEFAULT CURRENT_DATE, check_in TIMESTAMPTZ DEFAULT now(),
+  lead_id INT REFERENCES leads(id), customer_id INT REFERENCES customers(id), party_name TEXT,
+  visit_type TEXT, purpose TEXT, location TEXT, latitude NUMERIC(10,6), longitude NUMERIC(10,6),
+  person_met TEXT, person_designation TEXT, person_mobile TEXT, discussion TEXT, outcome TEXT,
+  order_potential NUMERIC(14,2) DEFAULT 0, next_action TEXT, next_follow_up DATE, photo TEXT,
+  user_id INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS trips (
+  id SERIAL PRIMARY KEY, trip_no TEXT UNIQUE, user_id INT REFERENCES users(id), trip_date DATE DEFAULT CURRENT_DATE,
+  started_at TIMESTAMPTZ DEFAULT now(), start_lat NUMERIC(10,6), start_lng NUMERIC(10,6), start_place TEXT, start_odo NUMERIC(10,1),
+  ended_at TIMESTAMPTZ, end_lat NUMERIC(10,6), end_lng NUMERIC(10,6), end_place TEXT, end_odo NUMERIC(10,1),
+  gps_km NUMERIC(10,2) DEFAULT 0, vehicle TEXT, status TEXT DEFAULT 'Active', remarks TEXT);
+CREATE TABLE IF NOT EXISTS trip_points (
+  id SERIAL PRIMARY KEY, trip_id INT REFERENCES trips(id) ON DELETE CASCADE, ts TIMESTAMPTZ DEFAULT now(),
+  lat NUMERIC(10,6) NOT NULL, lng NUMERIC(10,6) NOT NULL, accuracy NUMERIC(8,1), kind TEXT DEFAULT 'track',
+  visit_id INT REFERENCES visits(id), label TEXT);
+CREATE INDEX IF NOT EXISTS trip_points_trip ON trip_points(trip_id, ts);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS track_token TEXT;
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS road_km NUMERIC(10,2);
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS road_km_at TIMESTAMPTZ;
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'app';
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS customer_type TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS area TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS dsr_name TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS birthday DATE;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS anniversary DATE;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS programme TEXT;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS coil_sw NUMERIC(10,3) DEFAULT 0;
+ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS length_in NUMERIC(6,2) DEFAULT 0;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS length_in NUMERIC(6,2) DEFAULT 0;
+CREATE TABLE IF NOT EXISTS list_items (id SERIAL PRIMARY KEY, list TEXT NOT NULL, value TEXT NOT NULL, sort INT DEFAULT 0,
+  active BOOLEAN DEFAULT TRUE, UNIQUE(list, value));
+CREATE TABLE IF NOT EXISTS purlin_sections (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, ptype TEXT DEFAULT 'Z',
+  thickness NUMERIC(6,2), gsm INT, kg_per_m NUMERIC(8,3) NOT NULL, active BOOLEAN DEFAULT TRUE);
+CREATE TABLE IF NOT EXISTS files (id SERIAL PRIMARY KEY, owner_type TEXT, owner_id INT, name TEXT, mime TEXT, size INT,
+  data BYTEA, uploaded_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS files_owner ON files(owner_type, owner_id);
+CREATE TABLE IF NOT EXISTS coils (id SERIAL PRIMARY KEY, coil_no TEXT UNIQUE NOT NULL, supplier TEXT, works TEXT,
+  invoice_no TEXT, invoice_date DATE, product TEXT, brand TEXT, thickness NUMERIC(6,3), width_mm NUMERIC(8,1), colour TEXT,
+  grade TEXT, coating_gsm INT, heat_no TEXT, tc_no TEXT, weight_mt NUMERIC(10,3) NOT NULL, rate_pmt NUMERIC(12,2),
+  truck_no TEXT, location TEXT, closed BOOLEAN DEFAULT FALSE, remarks TEXT, file_id INT REFERENCES files(id),
+  created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS job_cards (id SERIAL PRIMARY KEY, jc_no TEXT UNIQUE NOT NULL, jc_date DATE DEFAULT CURRENT_DATE,
+  jc_time TEXT, kind TEXT DEFAULT 'sheet', order_id INT REFERENCES orders(id), customer_id INT REFERENCES customers(id),
+  customer_name TEXT, section_id INT REFERENCES purlin_sections(id), dsr_name TEXT, prepared_by TEXT, checked_by TEXT,
+  operator TEXT, status TEXT DEFAULT 'Open', remarks TEXT, source TEXT DEFAULT 'app', created_by INT REFERENCES users(id),
+  created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS job_cards_date ON job_cards(jc_date);
+CREATE TABLE IF NOT EXISTS job_card_lines (id SERIAL PRIMARY KEY, job_card_id INT REFERENCES job_cards(id) ON DELETE CASCADE,
+  sl INT, brand TEXT, thickness NUMERIC(6,3), colour TEXT, type TEXT, sheet_width NUMERIC(8,3), length_ft NUMERIC(10,3),
+  length_in NUMERIC(6,2), coil_sw NUMERIC(10,3), nos NUMERIC(10,2), qty NUMERIC(14,3), unit TEXT, remarks TEXT,
+  coil_id INT REFERENCES coils(id), coil_in_wt NUMERIC(10,2), coil_out_wt NUMERIC(10,2), mark TEXT, length_mm NUMERIC(10,1),
+  order_item_id INT REFERENCES order_items(id), sort INT DEFAULT 0);
+CREATE INDEX IF NOT EXISTS jcl_card ON job_card_lines(job_card_id);
+CREATE INDEX IF NOT EXISTS jcl_coil ON job_card_lines(coil_id);
+CREATE TABLE IF NOT EXISTS import_log (key TEXT PRIMARY KEY, info TEXT, done_at TIMESTAMPTZ DEFAULT now());
 """
 
 DEFAULT_SETTINGS = {
@@ -391,8 +427,9 @@ async def change_pw(request: Request, u=Depends(user), c=Depends(db)):
 
 
 # ---------------------------------------------------------------- masters
-CUST_F = ["name", "gstin", "contact_person", "mobile", "email", "address", "city", "state", "credit_limit", "active"]
-PROD_F = ["code", "name", "category", "uom", "rate", "gst_pct", "kg_per_rft", "cover_width_ft", "hsn", "active"]
+CUST_F = ["name", "gstin", "contact_person", "mobile", "email", "address", "city", "state", "credit_limit", "active",
+          "customer_type", "area", "dsr_name", "birthday", "anniversary", "programme"]
+PROD_F = ["code", "name", "category", "uom", "rate", "gst_pct", "kg_per_rft", "cover_width_ft", "coil_sw", "hsn", "active"]
 
 
 @app.get("/api/customers")
@@ -486,9 +523,15 @@ async def save_enquiry(request: Request, rid: int = None, u=Depends(user), c=Dep
 
 # ---------------------------------------------------------------- quotations
 def calc_line(it, prod):
-    L, pcs = D(it.get("length_ft")), D(it.get("pcs"))
+    ft, inch, pcs = D(it.get("length_ft")), D(it.get("length_in")), D(it.get("pcs"))
+    L = ft + inch / 12
     uom = it.get("uom") or (prod or {}).get("uom") or "nos"
-    if uom == "rft" and L > 0:
+    csw = D((prod or {}).get("coil_sw"))
+    if uom == "sqm" and L > 0:
+        qty = L * Decimal("0.305") * (csw if csw > 0 else Decimal(4)) * pcs   # same as the job card: ft x 0.305 x 4 x nos
+    elif uom == "kg" and L > 0 and csw > 0:
+        qty = L * Decimal("0.305") * csw * pcs                                # coil_sw = kg per running metre
+    elif uom == "rft" and L > 0:
         qty = L * pcs
     elif uom == "kg" and L > 0 and prod and D(prod["kg_per_rft"]) > 0:
         qty = L * pcs * D(prod["kg_per_rft"])
@@ -500,7 +543,7 @@ def calc_line(it, prod):
     gst = D(it.get("gst_pct")) if it.get("gst_pct") not in (None, "") else D((prod or {}).get("gst_pct", 18))
     qty = qty.quantize(Decimal("0.001"), ROUND_HALF_UP)
     return {"product_id": it.get("product_id") or None, "description": it.get("description") or (prod or {}).get("name"),
-            "colour": it.get("colour"), "length_ft": L, "pcs": pcs, "qty": qty, "uom": uom,
+            "colour": it.get("colour"), "length_ft": ft, "length_in": inch, "pcs": pcs, "qty": qty, "uom": uom,
             "rate": rate, "gst_pct": gst, "amount": r2(qty * rate)}
 
 
@@ -516,9 +559,9 @@ def totals(lines, disc_pct, freight):
 def write_items(c, table, fk, pid, lines):
     c.execute(f"DELETE FROM {table} WHERE {fk}=%s", (pid,))
     for i, l in enumerate(lines):
-        c.execute(f"INSERT INTO {table}({fk},product_id,description,colour,length_ft,pcs,qty,uom,rate,gst_pct,amount,sort)"
-                  " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                  (pid, l["product_id"], l["description"], l["colour"], l["length_ft"], l["pcs"], l["qty"], l["uom"],
+        c.execute(f"INSERT INTO {table}({fk},product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort)"
+                  " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  (pid, l["product_id"], l["description"], l["colour"], l["length_ft"], l["length_in"], l["pcs"], l["qty"], l["uom"],
                    l["rate"], l["gst_pct"], l["amount"], i))
 
 
@@ -595,8 +638,8 @@ def revise_quote(rid: int, u=Depends(user), c=Depends(db)):
             "gst_amt,total,terms,notes,status,created_by) SELECT quote_no,%s,enquiry_id,customer_id,valid_till,discount_pct,"
             "freight,subtotal,discount_amt,gst_amt,total,terms,notes,'Draft',%s FROM quotes WHERE id=%s RETURNING id",
             (maxrev + 1, u["id"], rid)).fetchone()["id"]
-        c.execute("INSERT INTO quote_items(quote_id,product_id,description,colour,length_ft,pcs,qty,uom,rate,gst_pct,amount,sort)"
-                  " SELECT %s,product_id,description,colour,length_ft,pcs,qty,uom,rate,gst_pct,amount,sort FROM quote_items"
+        c.execute("INSERT INTO quote_items(quote_id,product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort)"
+                  " SELECT %s,product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort FROM quote_items"
                   " WHERE quote_id=%s", (new, rid))
         c.execute("UPDATE quotes SET status='Revised' WHERE id=%s AND status IN ('Draft','Sent')", (rid,))
     return quote(new, u, c)
@@ -645,8 +688,8 @@ async def convert(rid: int, request: Request, u=Depends(user), c=Depends(db)):
                       (next_no(c, "SO"), rid, q["customer_id"], b.get("delivery_date") or None, b.get("customer_po"),
                        q["total"], D(b.get("advance")), st, "; ".join(why) or None, b.get("site_address"), b.get("notes"),
                        u["id"])).fetchone()["id"]
-        c.execute("INSERT INTO order_items(order_id,product_id,description,colour,length_ft,pcs,qty,uom,rate,gst_pct,amount,sort)"
-                  " SELECT %s,product_id,description,colour,length_ft,pcs,qty,uom,rate,gst_pct,amount,sort FROM quote_items"
+        c.execute("INSERT INTO order_items(order_id,product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort)"
+                  " SELECT %s,product_id,description,colour,length_ft,length_in,pcs,qty,uom,rate,gst_pct,amount,sort FROM quote_items"
                   " WHERE quote_id=%s", (o, rid))
         c.execute("UPDATE quotes SET status='Accepted' WHERE id=%s", (rid,))
         if q["enquiry_id"]:
@@ -1432,6 +1475,9 @@ def print_dc(rid: int, u=Depends(user), c=Depends(db)):
         f"<tr><td>{i + 1}</td><td>{E(it['description'])}{' - ' + E(it['colour']) if it['colour'] else ''}</td>"
         f"<td class='r'>{num(it['length_ft']) if D(it['length_ft']) else ''}</td><td class='r'>{num(it['pcs'])}</td>"
         f"<td class='r'>{num(it['qty'])} {E(it['uom'])}</td></tr>" for i, it in enumerate(d["items"]))
+    cl = order_coils(d["order_id"], u, c)
+    tcs = ("<p style='margin-top:12px;font-size:11px'><b>Material / Test certificates:</b> " + "; ".join(
+        f"Coil {E(k['coil_no'])}" + (f" (TC {E(k['tc_no'])})" if k['tc_no'] else "") for k in cl) + "</p>") if cl else ""
     return f"""<!doctype html><html><head><meta charset='utf-8'><title>{E(d['dc_no'])}</title>{PRINT_CSS}</head><body>
 <div class='noprint'><button onclick='print()'>Print / Save as PDF</button></div><div class='page'>{print_header(s, 'DELIVERY CHALLAN')}
 <div class='meta'><div class='box'><b>Consignee</b><br>{E(d['customer'])}<br>{E(d['site_address'] or d['address'])}<br>{E(d['city'])}
@@ -1441,7 +1487,510 @@ def print_dc(rid: int, u=Depends(user), c=Depends(db)):
 {('<br><b>Driver:</b> ' + E(d['driver_name']) + ' ' + E(d['driver_mobile'])) if d['driver_name'] else ''}
 {('<br><b>Invoice:</b> ' + E(d['invoice_no'])) if d['invoice_no'] else ''}{('<br><b>E-way bill:</b> ' + E(d['eway_bill_no'])) if d['eway_bill_no'] else ''}</div></div>
 <table><tr><th>#</th><th>Description</th><th class='r'>Length (ft)</th><th class='r'>Pcs</th><th class='r'>Qty</th></tr>{rows}</table>
+{tcs}
 <div class='sig'><div>Received in good condition<br><br><br>Customer signature</div><div>For {E(s.get('company_name'))}<br><br><br>Authorised Signatory</div></div>
+<div class='bar'></div></div></body></html>"""
+
+
+# ================================================================ PRODUCTION: masters, files, coils, job cards
+LISTS = ("brand", "colour", "type", "thickness", "unit")
+
+
+@app.get("/api/lists")
+def get_lists(u=Depends(user), c=Depends(db)):
+    out = {k: [] for k in LISTS}
+    for r in c.execute("SELECT id,list,value,active FROM list_items ORDER BY list, sort, value"):
+        out.setdefault(r["list"], []).append(r)
+    out["sections"] = c.execute("SELECT * FROM purlin_sections ORDER BY name").fetchall()
+    return out
+
+
+@app.post("/api/lists")
+async def add_list_item(request: Request, u=Depends(user), c=Depends(db)):
+    need(u, "admin", "production")
+    b = await request.json()
+    lst, val = (b.get("list") or "").strip(), (b.get("value") or "").strip().upper()
+    if lst not in LISTS or not val:
+        raise HTTPException(400, "Choose a list and enter a value")
+    n = c.execute("SELECT coalesce(max(sort),0)+1 n FROM list_items WHERE list=%s", (lst,)).fetchone()["n"]
+    c.execute("INSERT INTO list_items(list,value,sort) VALUES(%s,%s,%s) ON CONFLICT(list,value) DO UPDATE SET active=TRUE",
+              (lst, val, n))
+    return {"ok": True}
+
+
+@app.put("/api/lists/{rid}")
+async def edit_list_item(rid: int, request: Request, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    return upsert(c, "list_items", ["value", "active", "sort"], await request.json(), rid)
+
+
+@app.post("/api/sections")
+@app.put("/api/sections/{rid}")
+async def save_section(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    b = await request.json()
+    if not rid and (not (b.get("name") or "").strip() or D(b.get("kg_per_m")) <= 0):
+        raise HTTPException(400, "Enter the section name and kg per metre")
+    return upsert(c, "purlin_sections", ["name", "ptype", "thickness", "gsm", "kg_per_m", "active"], b, rid)
+
+
+# ---------------- files (PDF / image attachments, stored in the database)
+MAX_FILE = 4_000_000
+
+
+@app.post("/api/files")
+async def upload_file(request: Request, owner_type: str, owner_id: int, name: str = "file", u=Depends(user), c=Depends(db)):
+    need(u, "sales", "production", "dispatch", "purchase")
+    if owner_type not in ("coil", "job_card", "order", "customer"):
+        raise HTTPException(400, "Bad owner")
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "Empty file")
+    if len(data) > MAX_FILE:
+        raise HTTPException(400, "File is larger than 4 MB. Please compress or split the PDF.")
+    mime = request.headers.get("content-type", "application/octet-stream").split(";")[0]
+    r = c.execute("INSERT INTO files(owner_type,owner_id,name,mime,size,data,uploaded_by) VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                  "RETURNING id,name,size", (owner_type, owner_id, name[:200], mime, len(data), data, u["id"])).fetchone()
+    if owner_type == "coil":
+        c.execute("UPDATE coils SET file_id=coalesce(file_id,%s) WHERE id=%s", (r["id"], owner_id))
+    return r
+
+
+@app.get("/api/files")
+def list_files(owner_type: str, owner_id: int, u=Depends(user), c=Depends(db)):
+    return c.execute("SELECT id,name,mime,size,created_at FROM files WHERE owner_type=%s AND owner_id=%s ORDER BY id",
+                     (owner_type, owner_id)).fetchall()
+
+
+@app.get("/api/files/{fid}/{fname}")
+@app.get("/api/files/{fid}")
+def get_file(fid: int, fname: str = "", u=Depends(user), c=Depends(db)):
+    f = c.execute("SELECT name,mime,data FROM files WHERE id=%s", (fid,)).fetchone()
+    if not f:
+        raise HTTPException(404, "File not found")
+    return Response(bytes(f["data"]), media_type=f["mime"] or "application/octet-stream",
+                    headers={"Content-Disposition": f'inline; filename="{f["name"]}"', "Cache-Control": "private, max-age=3600"})
+
+
+@app.delete("/api/files/{fid}")
+def delete_file(fid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    c.execute("UPDATE coils SET file_id=NULL WHERE file_id=%s", (fid,))
+    c.execute("DELETE FROM files WHERE id=%s", (fid,))
+    return {"ok": True}
+
+
+# ---------------- coils (JSW invoice + test certificate) and live coil stock
+COIL_F = ["coil_no", "supplier", "works", "invoice_no", "invoice_date", "product", "brand", "thickness", "width_mm", "colour",
+          "grade", "coating_gsm", "heat_no", "tc_no", "weight_mt", "rate_pmt", "truck_no", "location", "closed", "remarks"]
+COIL_Q = ("SELECT k.id,k.coil_no,k.supplier,k.works,k.invoice_no,k.invoice_date,k.product,k.brand,k.thickness,k.width_mm,k.colour,"
+          "k.grade,k.coating_gsm,k.heat_no,k.tc_no,k.weight_mt,k.rate_pmt,k.truck_no,k.location,k.closed,k.remarks,k.file_id,k.created_at,"
+          " round(k.weight_mt*1000,1) weight_kg,"
+          " coalesce((SELECT sum(greatest(coalesce(l.coil_in_wt,0)-coalesce(l.coil_out_wt,0),0)) FROM job_card_lines l WHERE l.coil_id=k.id),0) used_kg,"
+          " (SELECT count(DISTINCT l.job_card_id) FROM job_card_lines l WHERE l.coil_id=k.id) job_cards,"
+          " (SELECT count(*) FROM files f WHERE f.owner_type='coil' AND f.owner_id=k.id) files"
+          " FROM coils k")
+
+
+def coil_row(r):
+    r["balance_kg"] = round(float(r["weight_kg"] or 0) - float(r["used_kg"] or 0), 1)
+    r["status"] = "Closed" if r["closed"] else ("Consumed" if r["balance_kg"] <= 20 else ("In use" if float(r["used_kg"] or 0) > 0 else "In stock"))
+    return r
+
+
+@app.get("/api/coils")
+def coils(status: str = "", u=Depends(user), c=Depends(db)):
+    rows = [coil_row(r) for r in c.execute(COIL_Q + " ORDER BY k.invoice_date DESC NULLS LAST, k.coil_no")]
+    if status == "available":
+        rows = [r for r in rows if r["status"] in ("In stock", "In use")]
+    elif status:
+        rows = [r for r in rows if r["status"] == status]
+    return rows
+
+
+@app.get("/api/coils/{rid}")
+def coil(rid: int, u=Depends(user), c=Depends(db)):
+    r = c.execute(COIL_Q + " WHERE k.id=%s", (rid,)).fetchone()
+    if not r:
+        raise HTTPException(404, "Coil not found")
+    r = coil_row(r)
+    r["usage"] = c.execute("SELECT j.id job_card_id, j.jc_no, j.jc_date, coalesce(cu.name,j.customer_name) customer, l.type, l.nos, l.qty,"
+                           " l.unit, l.coil_in_wt, l.coil_out_wt FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id"
+                           " LEFT JOIN customers cu ON cu.id=j.customer_id WHERE l.coil_id=%s ORDER BY j.jc_date, j.id", (rid,)).fetchall()
+    r["files_list"] = list_files("coil", rid, u, c)
+    return r
+
+
+@app.post("/api/coils")
+@app.put("/api/coils/{rid}")
+async def save_coil(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "production")
+    b = await request.json()
+    if not rid and (not (b.get("coil_no") or "").strip() or D(b.get("weight_mt")) <= 0):
+        raise HTTPException(400, "Coil number and weight (MT) are required")
+    if b.get("coil_no"):
+        b["coil_no"] = b["coil_no"].strip().upper()
+        dup = c.execute("SELECT id FROM coils WHERE coil_no=%s AND id<>%s", (b["coil_no"], rid or 0)).fetchone()
+        if dup:
+            raise HTTPException(400, f"Coil {b['coil_no']} already exists")
+    if not rid:
+        b["created_by"] = u["id"]
+        return upsert(c, "coils", COIL_F + ["created_by"], b)
+    return upsert(c, "coils", COIL_F, b, rid)
+
+
+@app.delete("/api/coils/{rid}")
+def delete_coil(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    if c.execute("SELECT 1 FROM job_card_lines WHERE coil_id=%s", (rid,)).fetchone():
+        raise HTTPException(400, "This coil is used in job cards - mark it Closed instead of deleting")
+    c.execute("DELETE FROM files WHERE owner_type='coil' AND owner_id=%s", (rid,))
+    c.execute("DELETE FROM coils WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
+# ---------------- job cards (Crayon format: CRS / dd / mm / yyyy / nnn, numbering restarts daily)
+JC_F = ["jc_date", "jc_time", "customer_id", "customer_name", "dsr_name", "prepared_by", "checked_by", "operator", "status",
+        "remarks", "section_id"]
+JCL_COLS = ["sl", "brand", "thickness", "colour", "type", "sheet_width", "length_ft", "length_in", "coil_sw", "nos", "qty", "unit",
+            "remarks", "coil_id", "coil_in_wt", "coil_out_wt", "mark", "length_mm", "order_item_id"]
+
+
+def jc_number(c, d):
+    d = d if isinstance(d, dt.date) else dt.date.fromisoformat(str(d))
+    key = "JC/" + d.isoformat()
+    while True:
+        n = c.execute("INSERT INTO counters(key,val) VALUES(%s,1) ON CONFLICT(key) DO UPDATE SET val=counters.val+1 RETURNING val",
+                      (key,)).fetchone()["val"]
+        no = f"CRS / {d.day:02d} / {d.month:02d} / {d.year} / {n:03d}"
+        if not c.execute("SELECT 1 FROM job_cards WHERE jc_no=%s", (no,)).fetchone():
+            return no
+
+
+def jc_line_calc(l, kind, kg_per_m):
+    """Sheets: qty = (ft + in/12) x 0.305 x coil_sw x nos (SQM uses coil_sw 4 = 1.22 m coil width; KG uses kg per metre).
+    Purlins: weight = length_mm/1000 x kg per metre x nos. A typed qty is kept when the line has no formula inputs."""
+    nos = D(l.get("nos"))
+    if kind == "purlin":
+        lm = D(l.get("length_mm"))
+        calc = (lm / 1000 * D(kg_per_m) * nos) if lm > 0 and kg_per_m else None
+        l["unit"] = l.get("unit") or "KG"
+    else:
+        L = D(l.get("length_ft")) + D(l.get("length_in")) / 12
+        unit = (l.get("unit") or "").upper()
+        csw = D(l.get("coil_sw")) or (Decimal(4) if unit == "SQM" else Decimal(0))
+        if unit in ("SQM", "KG") and L > 0 and csw > 0:
+            calc = L * Decimal("0.305") * csw * nos
+            l["coil_sw"] = csw
+        elif unit == "NOS":
+            calc = nos
+        else:
+            calc = None
+    if calc is not None and not l.get("qty_manual"):
+        l["qty"] = calc.quantize(Decimal("0.001"), ROUND_HALF_UP)
+    return l
+
+
+def write_jc_lines(c, jid, kind, section_id, lines):
+    kg = None
+    if kind == "purlin" and section_id:
+        r = c.execute("SELECT kg_per_m FROM purlin_sections WHERE id=%s", (section_id,)).fetchone()
+        kg = r and r["kg_per_m"]
+    c.execute("DELETE FROM job_card_lines WHERE job_card_id=%s", (jid,))
+    for i, l in enumerate(lines or []):
+        if not any(l.get(k) not in (None, "") for k in ("brand", "type", "nos", "qty", "mark", "length_mm", "length_ft")):
+            continue
+        for k in ("coil_id", "order_item_id"):
+            l[k] = int(l[k]) if str(l.get(k) or "").isdigit() else None
+        for k in ("thickness", "sheet_width", "length_ft", "length_in", "coil_sw", "nos", "qty", "coil_in_wt", "coil_out_wt", "length_mm"):
+            l[k] = None if l.get(k) in (None, "") else D(l[k])
+        l = jc_line_calc(l, kind, kg)
+        l["sl"] = l.get("sl") or i + 1
+        c.execute(f"INSERT INTO job_card_lines(job_card_id,{','.join(JCL_COLS)},sort) VALUES(%s,{','.join(['%s'] * len(JCL_COLS))},%s)",
+                  (jid, *[l.get(k) if l.get(k) != "" else None for k in JCL_COLS], i))
+
+
+JC_LIST = ("SELECT j.id,j.jc_no,j.jc_date,j.jc_time,j.kind,j.order_id,j.customer_id,coalesce(cu.name,j.customer_name) customer,"
+           " j.dsr_name,j.status,j.source,o.so_no, ps.name section,"
+           " (SELECT count(*) FROM job_card_lines l WHERE l.job_card_id=j.id) lines,"
+           " (SELECT coalesce(sum(qty),0) FROM job_card_lines l WHERE l.job_card_id=j.id AND l.unit='SQM') sqm,"
+           " (SELECT coalesce(sum(qty),0) FROM job_card_lines l WHERE l.job_card_id=j.id AND l.unit='KG') kg"
+           " FROM job_cards j LEFT JOIN customers cu ON cu.id=j.customer_id LEFT JOIN orders o ON o.id=j.order_id"
+           " LEFT JOIN purlin_sections ps ON ps.id=j.section_id WHERE TRUE")
+
+
+@app.get("/api/jobcards")
+def jobcards(status: str = "", kind: str = "", q: str = "", days: int = 30, source: str = "", u=Depends(user), c=Depends(db)):
+    sql, args = JC_LIST, []
+    if status:
+        sql += " AND j.status=%s"; args.append(status)
+    if kind:
+        sql += " AND j.kind=%s"; args.append(kind)
+    if source:
+        sql += " AND j.source=%s"; args.append(source)
+    if days:
+        sql += " AND j.jc_date >= CURRENT_DATE - %s"; args.append(days)
+    if q:
+        sql += " AND (j.jc_no ILIKE %s OR coalesce(cu.name,j.customer_name) ILIKE %s)"; args += [f"%{q}%", f"%{q}%"]
+    return c.execute(sql + " ORDER BY j.jc_date DESC, j.id DESC LIMIT 500", args).fetchall()
+
+
+@app.get("/api/jobcards/{rid}")
+def jobcard(rid: int, u=Depends(user), c=Depends(db)):
+    j = c.execute(JC_LIST + " AND j.id=%s", (rid,)).fetchone()
+    if not j:
+        raise HTTPException(404, "Job card not found")
+    full = c.execute("SELECT prepared_by,checked_by,operator,remarks,section_id FROM job_cards WHERE id=%s", (rid,)).fetchone()
+    j.update(full)
+    j["lines"] = c.execute("SELECT l.*, k.coil_no FROM job_card_lines l LEFT JOIN coils k ON k.id=l.coil_id WHERE job_card_id=%s "
+                           "ORDER BY sort, id", (rid,)).fetchall()
+    j["files_list"] = list_files("job_card", rid, u, c)
+    return j
+
+
+def order_lines_for_jc(c, oid, kind):
+    out = []
+    for i, it in enumerate(c.execute("SELECT oi.*, p.category, p.coil_sw FROM order_items oi LEFT JOIN products p ON p.id=oi.product_id "
+                                      "WHERE oi.order_id=%s ORDER BY oi.sort", (oid,)).fetchall()):
+        unit = {"sqm": "SQM", "kg": "KG", "nos": "NOS"}.get(it["uom"], (it["uom"] or "").upper())
+        out.append({"sl": i + 1, "brand": (it["description"] or "")[:60], "colour": it["colour"], "type": "", "sheet_width": None,
+                    "length_ft": it["length_ft"], "length_in": it["length_in"], "coil_sw": it["coil_sw"] or None, "nos": it["pcs"],
+                    "qty": it["qty"], "unit": unit, "order_item_id": it["id"], "length_mm": None, "mark": None})
+    return out
+
+
+@app.post("/api/jobcards")
+@app.put("/api/jobcards/{rid}")
+async def save_jobcard(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "production", "sales")
+    b = await request.json()
+    with c.transaction():
+        if rid:
+            cur = c.execute("SELECT kind, order_id FROM job_cards WHERE id=%s", (rid,)).fetchone()
+            if not cur:
+                raise HTTPException(404, "Job card not found")
+            kind = cur["kind"]
+            row = upsert(c, "job_cards", JC_F, b, rid)
+        else:
+            kind = b.get("kind") if b.get("kind") in ("sheet", "purlin") else "sheet"
+            oid = int(b["order_id"]) if str(b.get("order_id") or "").isdigit() else None
+            if oid:
+                o = c.execute("SELECT status, customer_id FROM orders WHERE id=%s", (oid,)).fetchone()
+                if not o or o["status"] in ("Pending Approval", "Rejected"):
+                    raise HTTPException(400, "The sales order must be approved first")
+                b.setdefault("customer_id", o["customer_id"])
+            if not (b.get("customer_id") or (b.get("customer_name") or "").strip()):
+                raise HTTPException(400, "Choose a customer or type the customer name")
+            b["jc_date"] = b.get("jc_date") or dt.datetime.now(IST).date().isoformat()
+            b["jc_time"] = b.get("jc_time") or dt.datetime.now(IST).strftime("%H.%M")
+            b.update(jc_no=jc_number(c, b["jc_date"]), kind=kind, order_id=oid, created_by=u["id"], source="app")
+            b.setdefault("prepared_by", u["name"])
+            row = upsert(c, "job_cards", JC_F + ["jc_no", "kind", "order_id", "created_by", "source"], b)
+            if oid and not b.get("lines"):
+                b["lines"] = order_lines_for_jc(c, oid, kind)
+            if oid:
+                c.execute("UPDATE orders SET status='In Production' WHERE id=%s AND status='Approved'", (oid,))
+        if "lines" in b:
+            write_jc_lines(c, row["id"], kind, b.get("section_id") or row.get("section_id"), b["lines"])
+        st = c.execute("SELECT status, order_id FROM job_cards WHERE id=%s", (row["id"],)).fetchone()
+        if st["order_id"] and st["status"] == "Done":
+            pend = c.execute("SELECT count(*) n FROM job_cards WHERE order_id=%s AND status<>'Done'", (st["order_id"],)).fetchone()["n"]
+            if pend == 0:
+                c.execute("UPDATE orders SET status='Ready' WHERE id=%s AND status IN ('Approved','In Production')", (st["order_id"],))
+    return jobcard(row["id"], u, c)
+
+
+@app.delete("/api/jobcards/{rid}")
+def delete_jobcard(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    c.execute("DELETE FROM files WHERE owner_type='job_card' AND owner_id=%s", (rid,))
+    c.execute("DELETE FROM job_cards WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
+@app.get("/api/orders/{rid}/coils")
+def order_coils(rid: int, u=Depends(user), c=Depends(db)):
+    """Coils used for this order (through its job cards) with their test-certificate files - for dispatch."""
+    return c.execute("SELECT DISTINCT k.id, k.coil_no, k.tc_no, k.heat_no, k.colour, k.thickness, k.invoice_no,"
+                     " (SELECT min(f.id) FROM files f WHERE f.owner_type='coil' AND f.owner_id=k.id) file_id"
+                     " FROM job_cards j JOIN job_card_lines l ON l.job_card_id=j.id JOIN coils k ON k.id=l.coil_id"
+                     " WHERE j.order_id=%s ORDER BY k.coil_no", (rid,)).fetchall()
+
+
+@app.get("/api/production/analysis")
+def production_analysis(year: int = 0, u=Depends(user), c=Depends(db)):
+    y = year or dt.date.today().year
+    rng = (dt.date(y, 1, 1), dt.date(y, 12, 31))
+    base = " FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id WHERE j.jc_date BETWEEN %s AND %s "
+    q = lambda sql, *a: c.execute(sql, (*rng, *a)).fetchall()
+    return {
+        "year": y,
+        "years": [r["y"] for r in c.execute("SELECT DISTINCT extract(year FROM jc_date)::int y FROM job_cards ORDER BY y DESC")],
+        "summary": c.execute("SELECT count(DISTINCT j.id) cards, count(*) lines, coalesce(sum(CASE WHEN l.unit='SQM' THEN l.qty END),0) sqm,"
+                             " coalesce(sum(CASE WHEN l.unit='KG' THEN l.qty END),0) kg, count(DISTINCT coalesce(j.customer_id::text,upper(j.customer_name))) customers"
+                             + base, rng).fetchone(),
+        "monthly": q("SELECT extract(month FROM j.jc_date)::int m, count(DISTINCT j.id) cards,"
+                     " coalesce(sum(CASE WHEN l.unit='SQM' THEN l.qty END),0) sqm, coalesce(sum(CASE WHEN l.unit='KG' THEN l.qty END),0) kg"
+                     + base + "GROUP BY 1 ORDER BY 1"),
+        "colours": q("SELECT coalesce(nullif(l.colour,''),'-') k, sum(l.qty) v" + base + "AND l.unit='SQM' GROUP BY 1 ORDER BY 2 DESC LIMIT 12"),
+        "thickness": q("SELECT coalesce(l.thickness::text,'-') k, sum(l.qty) v" + base + "AND l.unit='SQM' GROUP BY 1 ORDER BY 2 DESC LIMIT 10"),
+        "types": q("SELECT coalesce(nullif(l.type,''),'-') k, count(*) n, sum(CASE WHEN l.unit='SQM' THEN l.qty ELSE 0 END) sqm,"
+                   " sum(CASE WHEN l.unit='KG' THEN l.qty ELSE 0 END) kg" + base + "GROUP BY 1 ORDER BY 2 DESC LIMIT 15"),
+        "brands": q("SELECT coalesce(nullif(l.brand,''),'-') k, count(*) n, sum(CASE WHEN l.unit='SQM' THEN l.qty ELSE 0 END) sqm,"
+                    " sum(CASE WHEN l.unit='KG' THEN l.qty ELSE 0 END) kg" + base + "GROUP BY 1 ORDER BY 2 DESC LIMIT 15"),
+        "customers": q("SELECT coalesce(cu.name,j.customer_name) k, count(DISTINCT j.id) cards, coalesce(sum(CASE WHEN l.unit='SQM' THEN l.qty END),0) sqm,"
+                       " coalesce(sum(CASE WHEN l.unit='KG' THEN l.qty END),0) kg FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id"
+                       " LEFT JOIN customers cu ON cu.id=j.customer_id WHERE j.jc_date BETWEEN %s AND %s GROUP BY 1 ORDER BY 3 DESC LIMIT 15"),
+    }
+
+
+# ---------------- one-time data import (admin uploads crayon_import.json; the page sends it in chunks)
+@app.get("/api/admin/import-status")
+def import_status(u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    return {"log": c.execute("SELECT key,info,done_at FROM import_log ORDER BY done_at").fetchall(),
+            "counts": {t: c.execute(f"SELECT count(*) n FROM {t}").fetchone()["n"] for t in
+                       ("customers", "leads", "job_cards", "job_card_lines", "coils", "files", "list_items", "purlin_sections")}}
+
+
+@app.post("/api/admin/import/{section}")
+async def import_section(section: str, request: Request, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    b = await request.json()
+    items, tag = b.get("items") or [], b.get("tag") or section
+    n_new = 0
+    with c.transaction():
+        if section == "lists":
+            for lst, vals in items.items():
+                for i, v in enumerate(vals):
+                    r = c.execute("INSERT INTO list_items(list,value,sort) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",
+                                  (lst, str(v)[:80], i))
+                    n_new += r.rowcount
+        elif section == "sections":
+            for s_ in items:
+                r = c.execute("INSERT INTO purlin_sections(name,ptype,thickness,gsm,kg_per_m) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING",
+                              (s_["name"], s_["ptype"], s_["thickness"], s_["gsm"], s_["kg_per_m"]))
+                n_new += r.rowcount
+        elif section == "customers":
+            for x in items:
+                if c.execute("SELECT 1 FROM customers WHERE lower(name)=lower(%s)", (x["name"],)).fetchone():
+                    continue
+                c.execute("INSERT INTO customers(name,contact_person,mobile,email,address,city,area,dsr_name,birthday,anniversary,"
+                          "customer_type,programme,source) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                          (x["name"], x.get("contact_person") or None, x.get("mobile") or None, x.get("email") or None,
+                           x.get("address") or None, x.get("city") or None, x.get("area") or None, x.get("dsr_name") or None,
+                           x.get("birthday"), x.get("anniversary"), x.get("customer_type"), json.dumps(x.get("programme") or {}),
+                           x.get("source")))
+                n_new += 1
+        elif section == "leads":
+            for x in items:
+                if c.execute("SELECT 1 FROM leads WHERE lower(company)=lower(%s) AND coalesce(mobile,'')=%s", (x["company"], x.get("mobile") or "")).fetchone():
+                    continue
+                c.execute("INSERT INTO leads(lead_no,lead_date,company,contact_person,mobile,email,address,area,city,customer_type,source,"
+                          "referred_by,priority,status,remarks,created_by) VALUES(%s,coalesce(%s::date,CURRENT_DATE),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                          (next_no(c, "LD"), x.get("lead_date"), x["company"], x.get("contact_person") or None, x.get("mobile") or None,
+                           x.get("email") or None, x.get("address") or None, x.get("area") or None, x.get("city") or None,
+                           x.get("customer_type"), x.get("source"), x.get("referred_by") or None, x.get("priority") or "Cold",
+                           x.get("status") or "New", x.get("remarks") or None, u["id"]))
+                n_new += 1
+        elif section == "cards":
+            names = {r["k"]: r["id"] for r in c.execute("SELECT upper(name) k, id FROM customers")}
+            exist = {r["jc_no"] for r in c.execute("SELECT jc_no FROM job_cards WHERE jc_no = ANY(%s)", ([x["no"] for x in items],))}
+            lines = []
+            for x in items:
+                if x["no"] in exist:
+                    continue
+                jid = c.execute("INSERT INTO job_cards(jc_no,jc_date,jc_time,customer_id,customer_name,dsr_name,status,source,kind) "
+                                "VALUES(%s,%s,%s,%s,%s,%s,'Done','import','sheet') RETURNING id",
+                                (x["no"], x["date"], x.get("time") or None, names.get((x.get("customer") or "").upper()),
+                                 x.get("customer") or None, x.get("dsr") or None)).fetchone()["id"]
+                for i, l in enumerate(x["lines"]):
+                    lines.append((jid, *l, i))
+                n_new += 1
+            if lines:
+                with c.cursor() as cur:
+                    cur.executemany("INSERT INTO job_card_lines(job_card_id,sl,brand,thickness,colour,type,sheet_width,length_ft,length_in,"
+                                    "coil_sw,nos,qty,unit,remarks,coil_in_wt,coil_out_wt,sort) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                                    [tuple(None if v == "" else v for v in r) for r in lines])
+        elif section == "docs":
+            # each doc: {key,name,b64} plus the coils / job cards it belongs to
+            for x in items:
+                data = base64.b64decode(x["b64"])
+                for owner_type, oid in x.get("owners", []):
+                    if c.execute("SELECT 1 FROM files WHERE owner_type=%s AND owner_id=%s AND name=%s", (owner_type, oid, x["name"])).fetchone():
+                        continue
+                    fid = c.execute("INSERT INTO files(owner_type,owner_id,name,mime,size,data,uploaded_by) VALUES(%s,%s,%s,'application/pdf',%s,%s,%s) RETURNING id",
+                                    (owner_type, oid, x["name"], len(data), data, u["id"])).fetchone()["id"]
+                    if owner_type == "coil":
+                        c.execute("UPDATE coils SET file_id=coalesce(file_id,%s) WHERE id=%s", (fid, oid))
+                    n_new += 1
+        elif section == "coils":
+            ids = {}
+            for x in items:
+                r = c.execute("INSERT INTO coils(coil_no,supplier,works,invoice_no,invoice_date,product,brand,thickness,width_mm,colour,grade,"
+                              "coating_gsm,heat_no,tc_no,weight_mt,rate_pmt,truck_no,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                              "ON CONFLICT(coil_no) DO NOTHING RETURNING id",
+                              (x["coil_no"], x.get("supplier"), x.get("works"), x.get("invoice_no"), x.get("invoice_date"), x.get("product"),
+                               x.get("brand"), x.get("thickness"), x.get("width_mm"), x.get("colour"), x.get("grade"), x.get("coating_gsm"),
+                               x.get("heat_no"), x.get("tc_no"), x["weight_mt"], x.get("rate_pmt"), x.get("truck_no"), u["id"])).fetchone()
+                n_new += 1 if r else 0
+                ids[x["coil_no"]] = r["id"] if r else c.execute("SELECT id FROM coils WHERE coil_no=%s", (x["coil_no"],)).fetchone()["id"]
+            c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET info=EXCLUDED.info, done_at=now()",
+                      (f"{tag}", f"{n_new} new of {len(items)}"))
+            return {"ok": True, "new": n_new, "ids": ids}
+        elif section == "purlin_jobs":
+            ids = []
+            for x in items:
+                sec = c.execute("SELECT id FROM purlin_sections WHERE name=%s", (x["section"],)).fetchone()
+                key = f"purlin:{x['customer']}:{x['section']}"
+                old = c.execute("SELECT info FROM import_log WHERE key=%s", (key,)).fetchone()
+                if old:
+                    ids.append(int(old["info"])); continue
+                cid = c.execute("SELECT id FROM customers WHERE lower(name)=lower(%s)", (x["customer"],)).fetchone()
+                no = jc_number(c, dt.datetime.now(IST).date())
+                jid = c.execute("INSERT INTO job_cards(jc_no,jc_date,jc_time,kind,customer_id,customer_name,section_id,status,remarks,source,created_by) "
+                                "VALUES(%s,CURRENT_DATE,%s,'purlin',%s,%s,%s,'Open',%s,'import',%s) RETURNING id",
+                                (no, dt.datetime.now(IST).strftime("%H.%M"), cid and cid["id"], x["customer"], sec and sec["id"], x.get("remarks"), u["id"])).fetchone()["id"]
+                write_jc_lines(c, jid, "purlin", sec and sec["id"],
+                               [{"mark": m, "length_mm": L, "nos": n, "type": t, "qty": w, "qty_manual": True, "unit": "KG"} for m, L, n, t, w in x["lines"]])
+                c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s)", (key, str(jid)))
+                ids.append(jid); n_new += 1
+            return {"ok": True, "new": n_new, "ids": ids}
+        else:
+            raise HTTPException(400, "Unknown section")
+        c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET info=EXCLUDED.info, done_at=now()",
+                  (tag, f"{n_new} new of {len(items)}"))
+    return {"ok": True, "new": n_new}
+
+
+@app.get("/print/jc/{rid}", response_class=HTMLResponse)
+def print_jc(rid: int, u=Depends(user), c=Depends(db)):
+    j = jobcard(rid, u, c)
+    n = lambda v: "" if v in (None, "") else num(v)
+    if j["kind"] == "purlin":
+        head = "<tr><th>SL.NO</th><th>MARK</th><th>SECTION</th><th>TYPE</th><th class='r'>LENGTH (MM)</th><th class='r'>NOS</th><th class='r'>WEIGHT (KG)</th><th>REMARKS</th></tr>"
+        rows = "".join(f"<tr><td>{E(l['sl'])}</td><td>{E(l['mark'])}</td><td>{E(j['section'])}</td><td>{E(l['type'])}</td><td class='r'>{n(l['length_mm'])}</td>"
+                       f"<td class='r'>{n(l['nos'])}</td><td class='r'>{n(l['qty'])}</td><td>{E(l['remarks'])}</td></tr>" for l in j["lines"])
+        tot = sum(D(l["qty"]) for l in j["lines"])
+        rows += f"<tr><td colspan='5' class='r'><b>TOTAL</b></td><td class='r'><b>{n(sum(D(l['nos']) for l in j['lines']))}</b></td><td class='r'><b>{n(tot)}</b></td><td></td></tr>"
+    else:
+        head = ("<tr><th>SL.NO</th><th>BRAND</th><th>THICK</th><th>COLOUR</th><th>TYPE</th><th>SHEET WIDTH (M)</th><th>LENGTH FEET</th><th>INCHES</th>"
+                "<th>LENGTH MTR</th><th>COIL S W</th><th>NOS</th><th>QTY</th><th>UNIT</th><th>REMARKS</th><th>COIL NO</th><th>COIL IN WT</th><th>COIL OUT WT</th></tr>")
+        rows = "".join(f"<tr><td>{E(l['sl'])}</td><td>{E(l['brand'])}</td><td>{n(l['thickness'])}</td><td>{E(l['colour'])}</td><td>{E(l['type'])}</td>"
+                       f"<td>{n(l['sheet_width'])}</td><td>{n(l['length_ft'])}</td><td>{n(l['length_in'])}</td><td>{'0.305' if l['length_ft'] else ''}</td>"
+                       f"<td>{n(l['coil_sw'])}</td><td>{n(l['nos'])}</td><td>{n(l['qty'])}</td><td>{E(l['unit'])}</td><td>{E(l['remarks'])}</td>"
+                       f"<td>{E(l['coil_no'])}</td><td>{n(l['coil_in_wt'])}</td><td>{n(l['coil_out_wt'])}</td></tr>" for l in j["lines"])
+    return f"""<!doctype html><html><head><meta charset='utf-8'><title>{E(j['jc_no'])}</title>{PRINT_CSS}
+<style>.jc td,.jc th{{border:1px solid #9aa4ad;padding:4px 5px;font-size:10.5px}} .jc th{{background:#e6edf2;color:#15181B}}
+.jh{{display:flex;justify-content:space-between;font-weight:bold;margin:10px 0 6px;font-size:13px}} .sg{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:40px;text-align:center;font-weight:bold}}
+@page{{size:A4 landscape;margin:10mm}} .page{{max-width:1120px}}</style></head><body>
+<div class='noprint'><button onclick='print()'>Print / Save as PDF</button></div><div class='page'>
+<div class='hd'><img src='/logo.png' alt='Crayon'><div class='co'><b>{'PURLIN ' if j['kind']=='purlin' else ''}PRODUCTION JOB CARD</b></div></div>
+<div class='jh'><span>{E(j['jc_no'])}</span><span>TIME : {E(j['jc_time'])}</span><span>CUSTOMER NAME : {E(j['customer'])}</span>{('<span>SO : '+E(j['so_no'])+'</span>') if j['so_no'] else ''}</div>
+<table class='jc'>{head}{rows}</table>
+{('<p><b>Remarks:</b> '+E(j['remarks'])+'</p>') if j['remarks'] else ''}
+<p><b>DSR'S NAME :</b> {E(j['dsr_name'])}</p>
+<div class='sg'><div>PREPARED BY<br><br>{E(j['prepared_by'])}</div><div>CHECKED BY<br><br>{E(j['checked_by'])}</div><div>OPERATOR<br><br>{E(j['operator'])}</div></div>
 <div class='bar'></div></div></body></html>"""
 
 
