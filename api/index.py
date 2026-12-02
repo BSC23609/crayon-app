@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C18"
+BUILD = "C19"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -1972,6 +1972,18 @@ def _imp_petty(c, items):
     return n_new
 
 
+def _imp_products(c, items, deactivate=()):
+    n_new = 0
+    for x in items:
+        r = c.execute("INSERT INTO products(code,name,category,uom,rate,gst_pct,coil_sw,hsn) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)"
+                      " ON CONFLICT(code) DO NOTHING", (x["code"], x["name"], x["category"], x["uom"], x.get("rate") or 0,
+                                                     x.get("gst_pct") or 18, x.get("coil_sw") or 0, x.get("hsn") or None))
+        n_new += r.rowcount
+    if deactivate:   # sample placeholders - hide them unless someone already set a rate
+        c.execute("UPDATE products SET active=FALSE WHERE code = ANY(%s) AND coalesce(rate,0)=0", (list(deactivate),))
+    return n_new
+
+
 def _imp_lists(c, items):
     n_new = 0
     for lst, vals in items.items():
@@ -2045,8 +2057,9 @@ def auto_import(c):
                 nc = _imp_cards(c, d.get("cards") or [])
                 nk, _ = _imp_coils(c, d.get("coils") or [])
                 npc = _imp_petty(c, d.get("petty_cash") or [])
+                npr = _imp_products(c, d.get("products") or [], d.get("deactivate_codes") or ())
                 c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
-                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nk} coils, {npc} petty cash entries, {nl} list values added automatically"))
+                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nk} coils, {npc} petty cash entries, {npr} products, {nl} list values added automatically"))
         except Exception as e:
             print("auto import failed", f, e)
 
