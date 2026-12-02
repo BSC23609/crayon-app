@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C16"
+BUILD = "C17"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -1854,6 +1854,36 @@ def import_status(u=Depends(user), c=Depends(db)):
                        ("customers", "leads", "job_cards", "job_card_lines", "coils", "files", "list_items", "purlin_sections")}}
 
 
+def _imp_customers(c, items, uid=None):
+    n_new = 0
+    for x in items:
+        if c.execute("SELECT 1 FROM customers WHERE lower(name)=lower(%s)", (x["name"],)).fetchone():
+            continue
+        c.execute("INSERT INTO customers(name,contact_person,mobile,email,address,city,area,dsr_name,birthday,anniversary,"
+                  "customer_type,programme,source) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  (x["name"], x.get("contact_person") or None, x.get("mobile") or None, x.get("email") or None,
+                   x.get("address") or None, x.get("city") or None, x.get("area") or None, x.get("dsr_name") or None,
+                   x.get("birthday"), x.get("anniversary"), x.get("customer_type"), json.dumps(x.get("programme") or {}),
+                   x.get("source")))
+        n_new += 1
+    return n_new
+
+
+def _imp_leads(c, items, uid=None):
+    n_new = 0
+    for x in items:
+        if c.execute("SELECT 1 FROM leads WHERE lower(company)=lower(%s) AND coalesce(mobile,'')=%s", (x["company"], x.get("mobile") or "")).fetchone():
+            continue
+        c.execute("INSERT INTO leads(lead_no,lead_date,company,contact_person,mobile,email,address,area,city,customer_type,source,"
+                  "referred_by,priority,status,remarks,created_by) VALUES(%s,coalesce(%s::date,CURRENT_DATE),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  (next_no(c, "LD"), x.get("lead_date"), x["company"], x.get("contact_person") or None, x.get("mobile") or None,
+                   x.get("email") or None, x.get("address") or None, x.get("area") or None, x.get("city") or None,
+                   x.get("customer_type"), x.get("source"), x.get("referred_by") or None, x.get("priority") or "Cold",
+                   x.get("status") or "New", x.get("remarks") or None, uid))
+        n_new += 1
+    return n_new
+
+
 def _imp_lists(c, items):
     n_new = 0
     for lst, vals in items.items():
@@ -1922,9 +1952,11 @@ def auto_import(c):
                     continue
                 d = json.load(open(os.path.join(AUTO_DIR, f)))
                 nl = _imp_lists(c, d.get("lists") or {})
+                ncu = _imp_customers(c, d.get("customers") or [])
+                nld = _imp_leads(c, d.get("leads") or [])
                 nc = _imp_cards(c, d.get("cards") or [])
                 c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
-                          (key, f"{nc} job cards, {nl} list values added automatically"))
+                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nl} list values added automatically"))
         except Exception as e:
             print("auto import failed", f, e)
 
@@ -1944,27 +1976,9 @@ async def import_section(section: str, request: Request, u=Depends(user), c=Depe
                               (s_["name"], s_["ptype"], s_["thickness"], s_["gsm"], s_["kg_per_m"]))
                 n_new += r.rowcount
         elif section == "customers":
-            for x in items:
-                if c.execute("SELECT 1 FROM customers WHERE lower(name)=lower(%s)", (x["name"],)).fetchone():
-                    continue
-                c.execute("INSERT INTO customers(name,contact_person,mobile,email,address,city,area,dsr_name,birthday,anniversary,"
-                          "customer_type,programme,source) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                          (x["name"], x.get("contact_person") or None, x.get("mobile") or None, x.get("email") or None,
-                           x.get("address") or None, x.get("city") or None, x.get("area") or None, x.get("dsr_name") or None,
-                           x.get("birthday"), x.get("anniversary"), x.get("customer_type"), json.dumps(x.get("programme") or {}),
-                           x.get("source")))
-                n_new += 1
+            n_new = _imp_customers(c, items)
         elif section == "leads":
-            for x in items:
-                if c.execute("SELECT 1 FROM leads WHERE lower(company)=lower(%s) AND coalesce(mobile,'')=%s", (x["company"], x.get("mobile") or "")).fetchone():
-                    continue
-                c.execute("INSERT INTO leads(lead_no,lead_date,company,contact_person,mobile,email,address,area,city,customer_type,source,"
-                          "referred_by,priority,status,remarks,created_by) VALUES(%s,coalesce(%s::date,CURRENT_DATE),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                          (next_no(c, "LD"), x.get("lead_date"), x["company"], x.get("contact_person") or None, x.get("mobile") or None,
-                           x.get("email") or None, x.get("address") or None, x.get("area") or None, x.get("city") or None,
-                           x.get("customer_type"), x.get("source"), x.get("referred_by") or None, x.get("priority") or "Cold",
-                           x.get("status") or "New", x.get("remarks") or None, u["id"]))
-                n_new += 1
+            n_new = _imp_leads(c, items, u["id"])
         elif section == "cards":
             n_new = _imp_cards(c, items)
         elif section == "docs":

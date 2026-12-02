@@ -214,9 +214,11 @@ function calcLine(l){const p=PROD.find(x=>x.id==l.product_id)||{};const L=(+l.le
  if(u==='sqm'&&L>0)q=L*0.305*(csw||4)*pcs;else if(u==='kg'&&L>0&&csw>0)q=L*0.305*csw*pcs;else if(u==='rft'&&L>0)q=L*pcs;else if(u==='kg'&&L>0&&+p.kg_per_rft>0)q=L*pcs*p.kg_per_rft;else if(u==='sqft'&&L>0&&+p.cover_width_ft>0)q=L*pcs*p.cover_width_ft;else q=+l.qty>0?+l.qty:pcs;
  return {q:Math.round(q*1000)/1000,amt:Math.round(q*(+l.rate||0)*100)/100}}
 let QL=[];
+async function quickCust(e){e.preventDefault();const name=(prompt('New customer name')||'').trim();if(!name)return;const mobile=(prompt('Mobile (optional)')||'').trim();
+ const s=await post('/api/customers',{name,mobile,state:'Tamil Nadu',active:true,credit_limit:0});CUST=await api('/api/customers');const sel=$('#f_customer_id');if(sel){sel.innerHTML=custOpts().map(o=>{const[v,l]=Array.isArray(o)?o:[o,o];return `<option value="${esc(v)}">${esc(l)}</option>`}).join('');sel.value=s.id}toast('Customer added')}
 function quoteForm(q,pre={}){QL=q?q.items.map(i=>({...i})):[{}];const h=q||{customer_id:pre.customer_id,enquiry_id:pre.enquiry_id,discount_pct:0,freight:0};
  $('#mbody').innerHTML=`<h3>${q?'Edit '+esc(q.quote_no)+(q.rev?' R'+q.rev:''):'New quotation'}</h3>
- <div class="grid"><div><label>Customer</label>${field({k:'customer_id',type:'select',opts:custOpts()},h.customer_id)}</div>
+ <div class="grid"><div><label>Customer <a href="#" onclick="quickCust(event)">+ New customer</a></label>${field({k:'customer_id',type:'select',opts:custOpts()},h.customer_id)}</div>
  <div><label>Quote date</label>${field({k:'quote_date',type:'date'},h.quote_date||today())}</div><div><label>Valid till (blank = default)</label>${field({k:'valid_till',type:'date'},h.valid_till)}</div>
  <div><label>Discount %</label>${field({k:'discount_pct',type:'number'},h.discount_pct)}</div><div><label>Freight (Rs)</label>${field({k:'freight',type:'number'},h.freight)}</div></div>
  <div class="sec"><h4>Items</h4><table class="t lines" id="qlines"></table><button class="btn ghost sm" style="margin-top:6px" onclick="QL.push({});drawLines()">+ Add line</button></div>
