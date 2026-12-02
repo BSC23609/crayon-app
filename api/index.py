@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C17"
+BUILD = "C18"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -143,6 +143,10 @@ CREATE TABLE IF NOT EXISTS job_card_lines (id SERIAL PRIMARY KEY, job_card_id IN
 CREATE INDEX IF NOT EXISTS jcl_card ON job_card_lines(job_card_id);
 CREATE INDEX IF NOT EXISTS jcl_coil ON job_card_lines(coil_id);
 CREATE TABLE IF NOT EXISTS import_log (key TEXT PRIMARY KEY, info TEXT, done_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS petty_cash (id SERIAL PRIMARY KEY, entry_date DATE NOT NULL DEFAULT CURRENT_DATE, given_to TEXT,
+  account_head TEXT, receipt NUMERIC(12,2) DEFAULT 0, expense NUMERIC(12,2) DEFAULT 0, remarks TEXT, source TEXT DEFAULT 'app',
+  import_key TEXT UNIQUE, created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS petty_cash_date ON petty_cash(entry_date);
 """
 
 DEFAULT_SETTINGS = {
@@ -1493,6 +1497,65 @@ def print_dc(rid: int, u=Depends(user), c=Depends(db)):
 <div class='bar'></div></div></body></html>"""
 
 
+# ================================================================ PETTY CASH
+PC_F = ["entry_date", "given_to", "account_head", "receipt", "expense", "remarks"]
+
+
+@app.get("/api/pettycash")
+def petty(month: str = "", u=Depends(user), c=Depends(db)):
+    need(u, "accounts")
+    if not month:
+        month = dt.date.today().strftime("%Y-%m")
+    y, m = map(int, month.split("-"))
+    d1 = dt.date(y, m, 1)
+    d2 = dt.date(y + (m == 12), m % 12 + 1, 1)
+    opening = c.execute("SELECT coalesce(sum(receipt-expense),0) v FROM petty_cash WHERE entry_date<%s", (d1,)).fetchone()["v"]
+    rows = c.execute("SELECT p.*, us.name created_name FROM petty_cash p LEFT JOIN users us ON us.id=p.created_by"
+                     " WHERE entry_date>=%s AND entry_date<%s ORDER BY entry_date, id", (d1, d2)).fetchall()
+    bal = opening
+    for r in rows:
+        bal += (r["receipt"] or 0) - (r["expense"] or 0)
+        r["balance"] = bal
+    heads = c.execute("SELECT coalesce(account_head,'-') k, sum(expense) v FROM petty_cash WHERE entry_date>=%s AND entry_date<%s AND expense>0"
+                      " GROUP BY 1 ORDER BY 2 DESC", (d1, d2)).fetchall()
+    people = c.execute("SELECT coalesce(given_to,'-') k, sum(expense) v FROM petty_cash WHERE entry_date>=%s AND entry_date<%s AND expense>0"
+                       " GROUP BY 1 ORDER BY 2 DESC", (d1, d2)).fetchall()
+    months = c.execute("SELECT to_char(entry_date,'YYYY-MM') k, sum(receipt) r, sum(expense) e FROM petty_cash GROUP BY 1 ORDER BY 1").fetchall()
+    names = [r["v"] for r in c.execute("SELECT DISTINCT given_to v FROM petty_cash WHERE given_to IS NOT NULL ORDER BY 1")]
+    hl = [r["v"] for r in c.execute("SELECT value v FROM list_items WHERE list='pc_head' ORDER BY sort, value")]
+    hl += [r["v"] for r in c.execute("SELECT DISTINCT account_head v FROM petty_cash WHERE account_head IS NOT NULL ORDER BY 1") if r["v"] not in hl]
+    return {"month": month, "opening": opening, "receipts": sum(r["receipt"] or 0 for r in rows),
+            "expenses": sum(r["expense"] or 0 for r in rows), "closing": bal, "rows": rows, "heads": heads, "people": people,
+            "months": months, "names": names, "head_list": hl}
+
+
+@app.post("/api/pettycash")
+@app.put("/api/pettycash/{rid}")
+async def petty_save(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "accounts")
+    b = await request.json()
+    for k in ("receipt", "expense"):
+        b[k] = float(b.get(k) or 0)
+    if b["receipt"] <= 0 and b["expense"] <= 0:
+        raise HTTPException(400, "Enter a receipt or an expense amount")
+    if not b.get("entry_date"):
+        raise HTTPException(400, "Date is required")
+    for k in ("given_to", "account_head"):
+        b[k] = (b.get(k) or "").strip().upper() or None
+    with c.transaction():
+        if rid:
+            return upsert(c, "petty_cash", PC_F, b, rid)
+        b["created_by"] = u["id"]
+        return upsert(c, "petty_cash", PC_F + ["created_by"], b)
+
+
+@app.delete("/api/pettycash/{rid}")
+def petty_del(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "accounts")
+    c.execute("DELETE FROM petty_cash WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
 # ================================================================ PRODUCTION: masters, files, coils, job cards
 LISTS = ("brand", "colour", "type", "thickness", "unit")
 
@@ -1884,6 +1947,31 @@ def _imp_leads(c, items, uid=None):
     return n_new
 
 
+def _imp_coils(c, items, uid=None):
+    n_new = 0
+    ids = {}
+    for x in items:
+        r = c.execute("INSERT INTO coils(coil_no,supplier,works,invoice_no,invoice_date,product,brand,thickness,width_mm,colour,grade,"
+                      "coating_gsm,heat_no,tc_no,weight_mt,rate_pmt,truck_no,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                      "ON CONFLICT(coil_no) DO NOTHING RETURNING id",
+                      (x["coil_no"], x.get("supplier"), x.get("works"), x.get("invoice_no"), x.get("invoice_date"), x.get("product"),
+                       x.get("brand"), x.get("thickness"), x.get("width_mm"), x.get("colour"), x.get("grade"), x.get("coating_gsm"),
+                       x.get("heat_no"), x.get("tc_no"), x["weight_mt"], x.get("rate_pmt"), x.get("truck_no"), uid)).fetchone()
+        n_new += 1 if r else 0
+        ids[x["coil_no"]] = r["id"] if r else c.execute("SELECT id FROM coils WHERE coil_no=%s", (x["coil_no"],)).fetchone()["id"]
+    return n_new, ids
+
+
+def _imp_petty(c, items):
+    n_new = 0
+    for x in items:
+        r = c.execute("INSERT INTO petty_cash(entry_date,given_to,account_head,receipt,expense,remarks,source,import_key)"
+                      " VALUES(%s,%s,%s,%s,%s,%s,'import',%s) ON CONFLICT(import_key) DO NOTHING",
+                      (x["date"], x.get("given_to"), x.get("head"), x.get("receipt") or 0, x.get("expense") or 0, x.get("remarks"), x["key"]))
+        n_new += r.rowcount
+    return n_new
+
+
 def _imp_lists(c, items):
     n_new = 0
     for lst, vals in items.items():
@@ -1955,8 +2043,10 @@ def auto_import(c):
                 ncu = _imp_customers(c, d.get("customers") or [])
                 nld = _imp_leads(c, d.get("leads") or [])
                 nc = _imp_cards(c, d.get("cards") or [])
+                nk, _ = _imp_coils(c, d.get("coils") or [])
+                npc = _imp_petty(c, d.get("petty_cash") or [])
                 c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
-                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nl} list values added automatically"))
+                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nk} coils, {npc} petty cash entries, {nl} list values added automatically"))
         except Exception as e:
             print("auto import failed", f, e)
 
@@ -1994,16 +2084,7 @@ async def import_section(section: str, request: Request, u=Depends(user), c=Depe
                         c.execute("UPDATE coils SET file_id=coalesce(file_id,%s) WHERE id=%s", (fid, oid))
                     n_new += 1
         elif section == "coils":
-            ids = {}
-            for x in items:
-                r = c.execute("INSERT INTO coils(coil_no,supplier,works,invoice_no,invoice_date,product,brand,thickness,width_mm,colour,grade,"
-                              "coating_gsm,heat_no,tc_no,weight_mt,rate_pmt,truck_no,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                              "ON CONFLICT(coil_no) DO NOTHING RETURNING id",
-                              (x["coil_no"], x.get("supplier"), x.get("works"), x.get("invoice_no"), x.get("invoice_date"), x.get("product"),
-                               x.get("brand"), x.get("thickness"), x.get("width_mm"), x.get("colour"), x.get("grade"), x.get("coating_gsm"),
-                               x.get("heat_no"), x.get("tc_no"), x["weight_mt"], x.get("rate_pmt"), x.get("truck_no"), u["id"])).fetchone()
-                n_new += 1 if r else 0
-                ids[x["coil_no"]] = r["id"] if r else c.execute("SELECT id FROM coils WHERE coil_no=%s", (x["coil_no"],)).fetchone()["id"]
+            n_new, ids = _imp_coils(c, items, u["id"])
             c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET info=EXCLUDED.info, done_at=now()",
                       (f"{tag}", f"{n_new} new of {len(items)}"))
             return {"ok": True, "new": n_new, "ids": ids}

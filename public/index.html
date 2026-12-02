@@ -88,6 +88,8 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 <a data-v="disp">Dispatch</a><a data-v="cust">Customers</a><a data-v="prod">Products &amp; Rates</a></div></div>
 <div class="mod open" id="m_prodn"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Production</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="jobs">Job Cards</a><a data-v="coils">Coil Stock</a><a data-v="panal">Production Analysis</a></div></div>
+<div class="mod acc" id="m_acc"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Accounts</span><i>&#9662;</i></div>
+<div class="mitems"><a data-v="petty">Petty Cash</a></div></div>
 <div class="mod adm" id="m_admin"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Admin</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="users">Users</a><a data-v="masters">Masters</a><a data-v="importer">Import Data</a><a data-v="set">Settings</a></div></div>
 <div class="foot"><span id="who"></span><br><a style="padding:4px 0" onclick="chgPw()">Change password</a><a style="padding:4px 0" onclick="logout()">Log out</a><span id="build"></span></div></nav>
@@ -126,14 +128,14 @@ async function fpReset(){if($('#fpw').value!==$('#fpw2').value)return toast('Pas
 async function logout(){await post('/api/logout');showLogin()}
 async function boot(){try{ME=await api('/api/me')}catch(e){return showLogin()}
  $('#login').style.display='none';$('#app').style.display='block';$('#who').textContent=ME.name+' ('+ME.roles.join(', ')+')';$('#build').textContent=' · build '+ME.build;
- document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');
+ document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');document.querySelectorAll('.acc').forEach(a=>a.style.display=has('accounts')?'block':'none');
  await loadMasters();route();trkInit()}
 let LISTS={};async function loadMasters(){[CUST,PROD,SET,LISTS]=await Promise.all([api('/api/customers'),api('/api/products'),api('/api/settings'),api('/api/lists')]);USERS=await api('/api/users')}
 document.querySelectorAll('.side a[data-v]').forEach(a=>a.onclick=()=>{location.hash=a.dataset.v});
 window.onhashchange=route;
 function route(){const v=(location.hash.slice(1)||'dash').split('/')[0];document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.v===v));
  const on=document.querySelector('.side a.on');if(on)on.closest('.mod').classList.add('open');
- ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer}[v]||dash)()}
+ ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty}[v]||dash)()}
 
 /* ---------- generic form modal ---------- */
 function field(f,val){const v=val??f.def??'';
@@ -705,8 +707,29 @@ async function runImport(){const f=$('#impf').files[0];if(!f)return toast('Choos
   const own={};d.coils.forEach(c=>{(own[c.doc]=own[c.doc]||[]).push(['coil',ids[c.coil_no]])});d.purlin_jobs.forEach((p,i)=>{(own[p.doc]=own[p.doc]||[]).push(['job_card',pj.ids[i]])});
   for(const doc of d.docs){if(!own[doc.key])continue;await send('docs',[{name:doc.name,b64:doc.b64,owners:own[doc.key]}],'documents');log('  attached '+doc.name)}
   LISTS=await api('/api/lists');CUST=await api('/api/customers');log('Done.');toast('Import finished');setTimeout(importer,1500)}catch(e){log('Stopped: '+e.message+' - fix and run again (already imported rows are skipped).')}}
+/* ---------- petty cash ---------- */
+const ymNow=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')};
+const ymLabel=k=>{const[y,m]=k.split('-');return MON[+m-1]+' '+y};
+async function petty(){const mo=window._pcM||ymNow();const d=await api('/api/pettycash?month='+mo);window._PC=d;
+ const k=(l,v,a)=>`<div class="kpi ${a?'a':''}">${l}<b>${v}</b></div>`;const ms=[...new Set([...d.months.map(x=>x.k),ymNow(),mo])].sort().reverse();
+ $('#view').innerHTML=`<h2>Petty Cash</h2><div class="bar"><select style="width:auto" onchange="window._pcM=this.value;petty()">${ms.map(m=>`<option value="${m}" ${m===mo?'selected':''}>${ymLabel(m)}</option>`).join('')}</select>
+ <span class="sp"></span><button class="btn ghost" onclick="pcForm(null,'r')">+ Cash received</button><button class="btn" onclick="pcForm(null,'e')">+ Expense</button></div>
+ <div class="kpis">${k('Opening balance (Rs)',inr(d.opening))}${k('Received (Rs)',inr(d.receipts))}${k('Spent (Rs)',inr(d.expenses))}${k('Closing balance (Rs)',inr(d.closing),1)}</div>
+ <div class="charts"><div class="card cbox"><div class="ctitle">Spent by account head</div><div class="csub">Rs, ${ymLabel(mo)}</div>${d.heads.length?hbars(d.heads.map(x=>({k:x.k,v:+x.v})),''):'<p class="mut">No expenses</p>'}</div>
+ <div class="card cbox"><div class="ctitle">Spent by month</div><div class="csub">Rs, all months</div>${d.months.length?vbars(d.months.slice(-12).map(x=>({k:ymLabel(x.k).slice(0,3),v:+x.e,x:'Received '+inr(x.r)})),'Rs'):'<p class="mut">No data</p>'}</div></div>
+ <div class="sec"><h4>Entries - ${ymLabel(mo)}</h4>${table([{l:'Date',f:r=>esc(r.entry_date)},{l:'Given to / From',k:'given_to'},{l:'Account head',k:'account_head'},{l:'Remarks',k:'remarks'},
+  {l:'Received',r:1,f:r=>+r.receipt?inr(r.receipt):''},{l:'Spent',r:1,f:r=>+r.expense?inr(r.expense):''},{l:'Balance',r:1,f:r=>inr(r.balance)},
+  {l:'',f:r=>`<button class="btn sm ghost" onclick="event.stopPropagation();pcDel(${r.id})">Delete</button>`}],d.rows,1)}</div>
+ <div class="sec"><h4>Spent by person</h4>${table([{l:'Person',k:'k'},{l:'Spent (Rs)',r:1,f:r=>inr(r.v)}],d.people)}</div>`;
+ bindRows(d.rows,r=>pcForm(r));document.querySelectorAll('#view svg').forEach(chHover)}
+function pcForm(r,kind){const d=window._PC;const rec=r?+r.receipt>0:kind==='r';
+ form(r?'Edit entry':rec?'Cash received':'New expense',[{k:'entry_date',l:'Date',type:'date',def:today(),req:1},{k:'given_to',l:rec?'Received from':'Given to',req:1},
+  ...(rec?[]:[{k:'account_head',l:'Account head',type:'select',opts:['',...d.head_list],req:1}]),{k:rec?'receipt':'expense',l:'Amount (Rs)',type:'number',req:1},{k:'remarks',l:'Remarks / bill details',type:'area',wide:1}],
+  r,async b=>{if(rec)b.account_head=b.account_head||'CASH RECEIVED';r?await put('/api/pettycash/'+r.id,b):await post('/api/pettycash',b);closeM();toast('Saved');petty()},
+  `<datalist id="pcnames">${d.names.map(n=>`<option value="${esc(n)}">`).join('')}</datalist>`);$('#f_given_to').setAttribute('list','pcnames')}
+async function pcDel(id){if(!confirm('Delete this entry?'))return;await api('/api/pettycash/'+id,{method:'DELETE'});toast('Deleted');petty()}
 /* ---------- users & settings ---------- */
-const ROLES='admin, sales, approver, production, purchase, dispatch';
+const ROLES='admin, sales, approver, production, purchase, dispatch, accounts';
 async function users(){USERS=await api('/api/users');
  $('#view').innerHTML=`<h2>Users</h2><div class="bar"><span class="mut">Roles: ${ROLES} (comma separated, a user can have more than one)</span><span class="sp"></span><button class="btn" onclick="userForm()">+ New user</button></div>
  ${table([{l:'Name',k:'name'},{l:'Email',k:'email'},{l:'Mobile',k:'mobile'},{l:'Roles',k:'roles'},{l:'Active',f:r=>r.active?'Yes':'No'},{l:'',f:r=>`<button class="btn sm ghost" onclick="event.stopPropagation();trackSetup(${r.id})">Tracking setup</button>`}],USERS,1)}`;bindRows(USERS,r=>userForm(r))}
