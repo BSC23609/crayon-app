@@ -28,5 +28,11 @@
         }
       ]
     }
-  ]
+  ],
+  "functions": {
+    "api/index.py": {
+      "includeFiles": "api/data/**",
+      "maxDuration": 60
+    }
+  }
 }

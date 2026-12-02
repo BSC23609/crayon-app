@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C15"
+BUILD = "C16"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -195,6 +195,7 @@ def ensure_schema(c):
         if em and pw:
             c.execute("INSERT INTO users(name,email,roles,pw_hash) VALUES('Admin',%s,'admin',%s)", (em.lower(), hash_pw(pw)))
     _ready = True
+    auto_import(c)
 
 
 def fy_code(d=None):
@@ -1853,6 +1854,81 @@ def import_status(u=Depends(user), c=Depends(db)):
                        ("customers", "leads", "job_cards", "job_card_lines", "coils", "files", "list_items", "purlin_sections")}}
 
 
+def _imp_lists(c, items):
+    n_new = 0
+    for lst, vals in items.items():
+        for i, v in enumerate(vals):
+            r = c.execute("INSERT INTO list_items(list,value,sort) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",
+                          (lst, str(v)[:80], i))
+            n_new += r.rowcount
+    return n_new
+
+
+def _imp_cards(c, items):
+    n_new = 0
+    names = {r["k"]: r["id"] for r in c.execute("SELECT upper(name) k, id FROM customers")}
+    nos = [x["no"] for x in items]
+    exist = {r["jc_no"]: r for r in c.execute("SELECT jc_no, source, jc_date::text d, coalesce(customer_name,'') cn FROM job_cards"
+                                               " WHERE jc_no = ANY(%s) OR jc_no LIKE ANY(%s)", (nos, [n + "-X%" for n in nos]))}
+    lines = []
+    for x in items:
+        # same number already imported for the same day/customer -> skip (re-run safe);
+        # number taken by a card made in the app -> keep the Excel card as "<no>-X", "-X2"...
+        no, k, skip = x["no"], 1, False
+        while no in exist:
+            e = exist[no]
+            if e["source"] == "import" and e["d"] == x["date"] and e["cn"] == (x.get("customer") or ""):
+                skip = True
+                break
+            no = x["no"] + "-X" + (str(k) if k > 1 else "")
+            k += 1
+        if skip:
+            continue
+        jid = c.execute("INSERT INTO job_cards(jc_no,jc_date,jc_time,customer_id,customer_name,dsr_name,prepared_by,checked_by,operator,"
+                        "status,source,kind) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'Done','import','sheet') RETURNING id",
+                        (no, x["date"], x.get("time") or None, names.get((x.get("customer") or "").upper()),
+                         x.get("customer") or None, x.get("dsr") or None, x.get("prepared") or None,
+                         x.get("checked") or None, x.get("operator") or None)).fetchone()["id"]
+        exist[no] = {"source": "import", "d": x["date"], "cn": x.get("customer") or ""}
+        for i, l in enumerate(x["lines"]):
+            lines.append((jid, *l, i))
+        n_new += 1
+    if lines:
+        with c.cursor() as cur:
+            cur.executemany("INSERT INTO job_card_lines(job_card_id,sl,brand,thickness,colour,type,sheet_width,length_ft,length_in,"
+                            "coil_sw,nos,qty,unit,remarks,coil_in_wt,coil_out_wt,sort) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                            [tuple(None if v == "" else v for v in r) for r in lines])
+    return n_new
+
+
+AUTO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+
+def auto_import(c):
+    """Load bundled data files (api/data/*.json) once per database - runs on deploy, no manual upload."""
+    try:
+        files = sorted(f for f in os.listdir(AUTO_DIR) if f.endswith(".json"))
+    except OSError:
+        return
+    for f in files:
+        key = "auto:" + f
+        if c.execute("SELECT 1 FROM import_log WHERE key=%s", (key,)).fetchone():
+            continue
+        try:
+            with c.transaction():
+                if not c.execute("SELECT pg_try_advisory_xact_lock(770011)").fetchone()["pg_try_advisory_xact_lock"]:
+                    return
+                if c.execute("SELECT 1 FROM import_log WHERE key=%s", (key,)).fetchone():
+                    continue
+                d = json.load(open(os.path.join(AUTO_DIR, f)))
+                nl = _imp_lists(c, d.get("lists") or {})
+                nc = _imp_cards(c, d.get("cards") or [])
+                c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
+                          (key, f"{nc} job cards, {nl} list values added automatically"))
+        except Exception as e:
+            print("auto import failed", f, e)
+
+
 @app.post("/api/admin/import/{section}")
 async def import_section(section: str, request: Request, u=Depends(user), c=Depends(db)):
     need(u, "admin")
@@ -1861,11 +1937,7 @@ async def import_section(section: str, request: Request, u=Depends(user), c=Depe
     n_new = 0
     with c.transaction():
         if section == "lists":
-            for lst, vals in items.items():
-                for i, v in enumerate(vals):
-                    r = c.execute("INSERT INTO list_items(list,value,sort) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",
-                                  (lst, str(v)[:80], i))
-                    n_new += r.rowcount
+            n_new = _imp_lists(c, items)
         elif section == "sections":
             for s_ in items:
                 r = c.execute("INSERT INTO purlin_sections(name,ptype,thickness,gsm,kg_per_m) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING",
@@ -1894,38 +1966,7 @@ async def import_section(section: str, request: Request, u=Depends(user), c=Depe
                            x.get("status") or "New", x.get("remarks") or None, u["id"]))
                 n_new += 1
         elif section == "cards":
-            names = {r["k"]: r["id"] for r in c.execute("SELECT upper(name) k, id FROM customers")}
-            nos = [x["no"] for x in items]
-            exist = {r["jc_no"]: r for r in c.execute("SELECT jc_no, source, jc_date::text d, coalesce(customer_name,'') cn FROM job_cards"
-                                                       " WHERE jc_no = ANY(%s) OR jc_no LIKE ANY(%s)", (nos, [n + "-X%" for n in nos]))}
-            lines = []
-            for x in items:
-                # same number already imported for the same day/customer -> skip (re-run safe);
-                # number taken by a card made in the app -> keep the Excel card as "<no>-X", "-X2"...
-                no, k, skip = x["no"], 1, False
-                while no in exist:
-                    e = exist[no]
-                    if e["source"] == "import" and e["d"] == x["date"] and e["cn"] == (x.get("customer") or ""):
-                        skip = True
-                        break
-                    no = x["no"] + "-X" + (str(k) if k > 1 else "")
-                    k += 1
-                if skip:
-                    continue
-                jid = c.execute("INSERT INTO job_cards(jc_no,jc_date,jc_time,customer_id,customer_name,dsr_name,prepared_by,checked_by,operator,"
-                                "status,source,kind) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'Done','import','sheet') RETURNING id",
-                                (no, x["date"], x.get("time") or None, names.get((x.get("customer") or "").upper()),
-                                 x.get("customer") or None, x.get("dsr") or None, x.get("prepared") or None,
-                                 x.get("checked") or None, x.get("operator") or None)).fetchone()["id"]
-                exist[no] = {"source": "import", "d": x["date"], "cn": x.get("customer") or ""}
-                for i, l in enumerate(x["lines"]):
-                    lines.append((jid, *l, i))
-                n_new += 1
-            if lines:
-                with c.cursor() as cur:
-                    cur.executemany("INSERT INTO job_card_lines(job_card_id,sl,brand,thickness,colour,type,sheet_width,length_ft,length_in,"
-                                    "coil_sw,nos,qty,unit,remarks,coil_in_wt,coil_out_wt,sort) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                                    [tuple(None if v == "" else v for v in r) for r in lines])
+            n_new = _imp_cards(c, items)
         elif section == "docs":
             # each doc: {key,name,b64} plus the coils / job cards it belongs to
             for x in items:
