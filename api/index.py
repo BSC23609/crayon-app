@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C12"
+BUILD = "C13"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS trip_points (
   lat NUMERIC(10,6) NOT NULL, lng NUMERIC(10,6) NOT NULL, accuracy NUMERIC(8,1), kind TEXT DEFAULT 'track',
   visit_id INT REFERENCES visits(id), label TEXT);
 CREATE INDEX IF NOT EXISTS trip_points_trip ON trip_points(trip_id, ts);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS track_token TEXT;
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS road_km NUMERIC(10,2);
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS road_km_at TIMESTAMPTZ;
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'app';
 CREATE TABLE IF NOT EXISTS counters (key TEXT PRIMARY KEY, val INT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, val TEXT);
 CREATE TABLE IF NOT EXISTS customers (
@@ -1007,26 +1011,69 @@ def recalc_km(c, tid):
     return round(km, 2)
 
 
-def add_point(c, tid, lat, lng, acc=None, kind="track", visit_id=None, label=None, force=False):
-    """Store a GPS point. Track pings are skipped when inaccurate (>150 m), too close to the last point (<100 m),
-    or an impossible jump (>150 km/h) so GPS noise doesn't inflate the distance."""
+def add_point(c, tid, lat, lng, acc=None, kind="track", visit_id=None, label=None, force=False, ts=None, recalc=True):
+    """Store a GPS point. Track pings are skipped when inaccurate (>150 m), too close to the previous point (<80 m),
+    or an impossible jump (>150 km/h) so GPS noise doesn't inflate the distance. ts = device time (default now)."""
     lat, lng = float(lat), float(lng)
-    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
         raise HTTPException(400, "Bad GPS position")
+    ts = ts or dt.datetime.now(dt.timezone.utc)
     if not force:
         if acc not in (None, "") and float(acc) > 150:
             return {"skipped": "low accuracy"}
-        last = c.execute("SELECT lat,lng,ts FROM trip_points WHERE trip_id=%s ORDER BY ts DESC, id DESC LIMIT 1", (tid,)).fetchone()
+        last = c.execute("SELECT lat,lng,ts FROM trip_points WHERE trip_id=%s AND ts<=%s ORDER BY ts DESC, id DESC LIMIT 1",
+                         (tid, ts)).fetchone()
         if last:
             d = km_between(last["lat"], last["lng"], lat, lng)
-            if d < 0.1:
+            if d < 0.08:
                 return {"skipped": "not moved"}
-            hrs = max((dt.datetime.now(dt.timezone.utc) - last["ts"]).total_seconds() / 3600, 1 / 3600)
+            hrs = max((ts - last["ts"]).total_seconds() / 3600, 1 / 3600)
             if d / hrs > 150:
                 return {"skipped": "jump"}
-    c.execute("INSERT INTO trip_points(trip_id,lat,lng,accuracy,kind,visit_id,label) VALUES(%s,%s,%s,%s,%s,%s,%s)",
-              (tid, lat, lng, acc if acc not in ("",) else None, kind, visit_id, label))
-    return {"ok": True, "km": recalc_km(c, tid)}
+    c.execute("INSERT INTO trip_points(trip_id,lat,lng,accuracy,kind,visit_id,label,ts) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)",
+              (tid, lat, lng, acc if acc not in ("",) else None, kind, visit_id, label, ts))
+    return {"ok": True, "km": recalc_km(c, tid) if recalc else None}
+
+
+# ---- Google Roads API: snap GPS points onto roads and measure the real road distance (like Google Timeline)
+GOOGLE_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
+
+
+def road_km_for(c, tid):
+    """Returns road km along the snapped path, or None if no key / not enough points / Google error."""
+    if not GOOGLE_KEY:
+        return None
+    pts = c.execute("SELECT lat,lng FROM trip_points WHERE trip_id=%s ORDER BY ts, id", (tid,)).fetchall()
+    if len(pts) < 2:
+        return 0.0
+    total, prev = 0.0, None
+    # snapToRoads takes up to 100 points per call; overlap chunks by one point so no segment is lost
+    for i in range(0, len(pts) - 1, 99):
+        chunk = pts[i:i + 100]
+        path = "|".join(f"{float(p['lat']):.6f},{float(p['lng']):.6f}" for p in chunk)
+        url = ("https://roads.googleapis.com/v1/snapToRoads?interpolate=true&key=" + urllib.parse.quote(GOOGLE_KEY)
+               + "&path=" + urllib.parse.quote(path, safe=",|"))
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                j = json.loads(r.read() or b"{}")
+        except Exception:
+            return None
+        snapped = [(sp["location"]["latitude"], sp["location"]["longitude"]) for sp in j.get("snappedPoints", [])]
+        if not snapped:
+            # fall back to straight line for this chunk
+            snapped = [(float(p["lat"]), float(p["lng"])) for p in chunk]
+        if prev:
+            total += km_between(prev[0], prev[1], snapped[0][0], snapped[0][1])
+        total += sum(km_between(a[0], a[1], b[0], b[1]) for a, b in zip(snapped, snapped[1:]))
+        prev = snapped[-1]
+    return round(total, 2)
+
+
+def update_road_km(c, tid):
+    km = road_km_for(c, tid)
+    if km is not None:
+        c.execute("UPDATE trips SET road_km=%s, road_km_at=now() WHERE id=%s", (km, tid))
+    return km
 
 
 def need_gps(b):
@@ -1080,13 +1127,125 @@ async def trip_end(request: Request, u=Depends(user), c=Depends(db)):
         if b.get("lat") not in (None, "") and b.get("lng") not in (None, ""):
             add_point(c, t["id"], b["lat"], b["lng"], b.get("accuracy"), "end", label=b.get("place") or "End", force=True)
         km = recalc_km(c, t["id"])
+        rk = update_road_km(c, t["id"])
         c.execute("UPDATE trips SET status='Closed', ended_at=now(), end_lat=%s, end_lng=%s, end_place=%s, end_odo=%s, "
                   "remarks=%s WHERE id=%s", (b.get("lat") or None, b.get("lng") or None, b.get("place") or None,
                                             b.get("odo") or None, b.get("remarks") or None, t["id"]))
-    return {"ok": True, "km": km, "trip_no": t["trip_no"]}
+    return {"ok": True, "km": rk if rk is not None else km, "road": rk is not None, "trip_no": t["trip_no"]}
 
 
-TRIP_LIST = ("SELECT t.*, us.name salesperson, (SELECT count(*) FROM trip_points p WHERE p.trip_id=t.id AND p.kind='visit') visits, "
+def parse_dev_ts(v):
+    now = dt.datetime.now(dt.timezone.utc)
+    if v in (None, ""):
+        return now
+    try:
+        if str(v).replace(".", "", 1).isdigit():
+            f = float(v)
+            ts = dt.datetime.fromtimestamp(f / 1000 if f > 1e11 else f, dt.timezone.utc)
+        else:
+            ts = dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=dt.timezone.utc)
+    except Exception:
+        return now
+    # ignore clock nonsense (future or >2 days old)
+    return now if ts > now + dt.timedelta(minutes=5) or ts < now - dt.timedelta(days=2) else ts
+
+
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+
+@app.api_route("/api/gps", methods=["GET", "POST"])
+async def gps_ingest(request: Request, c=Depends(db)):
+    """Background location from the Traccar Client phone app (OsmAnd protocol: query params, or JSON body).
+    Device identifier = the user's tracking ID. A point with no running trip starts one automatically;
+    a running trip from an earlier day is closed at its last point first."""
+    ensure_schema(c)
+    q = dict(request.query_params)
+    if request.method == "POST":
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict):
+            loc = body.get("location") or {}
+            co = loc.get("coords") or {}
+            q.setdefault("id", body.get("device_id") or body.get("id"))
+            if co:
+                q.setdefault("lat", co.get("latitude")); q.setdefault("lon", co.get("longitude"))
+                q.setdefault("accuracy", co.get("accuracy")); q.setdefault("timestamp", loc.get("timestamp"))
+            else:
+                for k in ("lat", "lon", "accuracy", "timestamp"):
+                    if body.get(k) is not None:
+                        q.setdefault(k, body.get(k))
+    dev = (q.get("id") or q.get("deviceid") or "").strip()
+    lat, lon = q.get("lat"), q.get("lon") or q.get("lng")
+    if not dev:
+        raise HTTPException(400, "Missing device id")
+    u = c.execute("SELECT id FROM users WHERE track_token=%s AND active", (dev,)).fetchone()
+    if not u:
+        raise HTTPException(404, "Unknown tracking ID")
+    if lat in (None, "") or lon in (None, ""):
+        return {"ok": True, "skipped": "no position"}
+    ts = parse_dev_ts(q.get("timestamp"))
+    with c.transaction():
+        t = active_trip(c, u["id"])
+        if t:
+            last = c.execute("SELECT max(ts) m FROM trip_points WHERE trip_id=%s", (t["id"],)).fetchone()["m"] or t["started_at"]
+            if last.astimezone(IST).date() < ts.astimezone(IST).date():
+                lp = c.execute("SELECT lat,lng FROM trip_points WHERE trip_id=%s ORDER BY ts DESC, id DESC LIMIT 1", (t["id"],)).fetchone()
+                recalc_km(c, t["id"])
+                update_road_km(c, t["id"])
+                c.execute("UPDATE trips SET status='Closed', ended_at=%s, end_lat=%s, end_lng=%s, end_place=coalesce(end_place,'Auto-closed') "
+                          "WHERE id=%s", (last, lp and lp["lat"], lp and lp["lng"], t["id"]))
+                t = None
+        if not t:
+            ended = c.execute("SELECT 1 FROM trips WHERE user_id=%s AND trip_date=%s AND status='Closed' "
+                              "AND coalesce(end_place,'')<>'Auto-closed'", (u["id"], ts.astimezone(IST).date())).fetchone()
+            if ended:
+                return {"ok": True, "skipped": "trip already ended today - start a new trip in the app to track again"}
+            t = c.execute("INSERT INTO trips(trip_no,user_id,trip_date,started_at,start_lat,start_lng,start_place,source) "
+                          "VALUES(%s,%s,%s,%s,%s,%s,'Auto (tracking app)','tracker') RETURNING *",
+                          (next_no(c, "TR"), u["id"], ts.astimezone(IST).date(), ts, lat, lon)).fetchone()
+            add_point(c, t["id"], lat, lon, q.get("accuracy"), "start", label="Start", force=True, ts=ts)
+            return {"ok": True, "trip": t["trip_no"], "started": True}
+        if t["source"] != "tracker":
+            c.execute("UPDATE trips SET source='app+tracker' WHERE id=%s AND source='app'", (t["id"],))
+        return add_point(c, t["id"], lat, lon, q.get("accuracy"), ts=ts)
+
+
+@app.post("/api/trips/{rid}/road-km")
+def trip_road_km(rid: int, u=Depends(user), c=Depends(db)):
+    if not GOOGLE_KEY:
+        raise HTTPException(400, "GOOGLE_MAPS_API_KEY is not set in Vercel")
+    t = c.execute("SELECT user_id FROM trips WHERE id=%s", (rid,)).fetchone()
+    if not t:
+        raise HTTPException(404, "Trip not found")
+    if "admin" not in u["role_set"] and u["id"] != t["user_id"]:
+        raise HTTPException(403, "Not allowed")
+    km = update_road_km(c, rid)
+    if km is None:
+        raise HTTPException(502, "Google Roads API did not answer. Check that the Roads API is enabled for the key.")
+    return {"ok": True, "road_km": km}
+
+
+@app.get("/api/tracking-setup")
+def tracking_setup(request: Request, user_id: int = 0, regen: int = 0, u=Depends(user), c=Depends(db)):
+    uid = user_id or u["id"]
+    if uid != u["id"]:
+        need(u, "admin")
+    row = c.execute("SELECT id,name,track_token FROM users WHERE id=%s", (uid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "User not found")
+    tok = row["track_token"]
+    if not tok or regen:
+        tok = "crs-" + secrets.token_hex(6)
+        c.execute("UPDATE users SET track_token=%s WHERE id=%s", (tok, uid))
+    base = f"{request.headers.get('x-forwarded-proto', request.url.scheme)}://{request.headers.get('host', request.url.netloc)}"
+    return {"name": row["name"], "device_id": tok, "server_url": base + "/api/gps", "road_km": bool(GOOGLE_KEY)}
+
+
+TRIP_LIST = ("SELECT t.*, coalesce(t.road_km, t.gps_km) km, us.name salesperson, (SELECT count(*) FROM trip_points p WHERE p.trip_id=t.id AND p.kind='visit') visits, "
              "(SELECT count(*) FROM trip_points p WHERE p.trip_id=t.id) points, "
              "CASE WHEN t.end_odo IS NOT NULL AND t.start_odo IS NOT NULL THEN t.end_odo-t.start_odo END odo_km, "
              "round(extract(epoch FROM coalesce(t.ended_at,now())-t.started_at)/3600.0,2) hours "
@@ -1150,8 +1309,8 @@ def sales_dashboard(u=Depends(user), c=Depends(db)):
         "visits_today": one("SELECT count(*) n FROM visits WHERE visit_date=CURRENT_DATE"),
         "visits_month": one("SELECT count(*) n FROM visits WHERE date_trunc('month',visit_date)=date_trunc('month',CURRENT_DATE)"),
         "converted_month": one("SELECT count(*) n FROM leads WHERE status='Converted' AND date_trunc('month',updated_at)=date_trunc('month',now())"),
-        "km_today": one("SELECT coalesce(sum(gps_km),0) n FROM trips WHERE trip_date=CURRENT_DATE"),
-        "km_month": one("SELECT coalesce(sum(gps_km),0) n FROM trips WHERE date_trunc('month',trip_date)=date_trunc('month',CURRENT_DATE)"),
+        "km_today": one("SELECT coalesce(sum(coalesce(road_km,gps_km)),0) n FROM trips WHERE trip_date=CURRENT_DATE"),
+        "km_month": one("SELECT coalesce(sum(coalesce(road_km,gps_km)),0) n FROM trips WHERE date_trunc('month',trip_date)=date_trunc('month',CURRENT_DATE)"),
         "active_trips": one("SELECT count(*) n FROM trips WHERE status='Active'"),
         "trips_today": c.execute(TRIP_LIST + " AND t.trip_date=CURRENT_DATE ORDER BY t.started_at").fetchall(),
         "due": c.execute(f"SELECT l.id, l.lead_no, l.company, l.mobile, l.priority, l.status, l.next_follow_up, us.name owner "
@@ -1161,7 +1320,7 @@ def sales_dashboard(u=Depends(user), c=Depends(db)):
             "SELECT us.name, (SELECT count(*) FROM leads l WHERE l.owner_id=us.id AND date_trunc('month',l.lead_date)=date_trunc('month',CURRENT_DATE)) leads,"
             " (SELECT count(*) FROM visits v WHERE v.user_id=us.id AND date_trunc('month',v.visit_date)=date_trunc('month',CURRENT_DATE)) visits,"
             " (SELECT count(*) FROM leads l WHERE l.owner_id=us.id AND l.status='Converted' AND date_trunc('month',l.updated_at)=date_trunc('month',now())) converted,"
-            " (SELECT coalesce(sum(t.gps_km),0) FROM trips t WHERE t.user_id=us.id AND date_trunc('month',t.trip_date)=date_trunc('month',CURRENT_DATE)) km,"
+            " (SELECT coalesce(sum(coalesce(t.road_km,t.gps_km)),0) FROM trips t WHERE t.user_id=us.id AND date_trunc('month',t.trip_date)=date_trunc('month',CURRENT_DATE)) km,"
             " (SELECT count(*) FROM trips t WHERE t.user_id=us.id AND date_trunc('month',t.trip_date)=date_trunc('month',CURRENT_DATE)) trips"
             " FROM users us WHERE us.active ORDER BY km DESC, visits DESC, leads DESC").fetchall(),
     }

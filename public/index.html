@@ -403,8 +403,8 @@ function trkStop(){if(TRK.watch!==null)navigator.geolocation.clearWatch(TRK.watc
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&TRK.trip){TRK.lastSent=0;if('wakeLock' in navigator&&!TRK.wake)navigator.wakeLock.request('screen').then(w=>TRK.wake=w).catch(()=>{})}});
 async function tripBar(){if(!$('#tripbar'))return;try{TRK.trip=(await api('/api/trips/active')).trip}catch(e){}tripBarPaint()}
 function tripBarPaint(){const el=$('#tripbar');if(!el)return;const t=TRK.trip;
- el.innerHTML=t?`<div class="tbar on"><span class="dot"></span><div><b>Trip ${esc(t.trip_no)} running</b> since ${tm(t.started_at)}<div class="mut">${km(t.gps_km)} travelled · ${t.points||0} GPS points · keep this app open while travelling</div></div><span class="sp"></span><button class="btn red" onclick="tripEndForm()">End trip</button></div>`
- :(has('sales')?`<div class="tbar"><div><b>No trip running</b><div class="mut">Start a trip when you leave for field work. Your route and distance are recorded until you end it.</div></div><span class="sp"></span><button class="btn" onclick="tripStartForm()">Start trip</button></div>`:'')}
+ el.innerHTML=t?`<div class="tbar on"><span class="dot"></span><div><b>Trip ${esc(t.trip_no)} running</b> since ${tm(t.started_at)}<div class="mut">${km(t.gps_km)} travelled · ${t.points||0} GPS points · keep this app open, or use the <a onclick="trackSetup()" style="cursor:pointer">phone tracking app</a></div></div><span class="sp"></span><button class="btn red" onclick="tripEndForm()">End trip</button></div>`
+ :(has('sales')?`<div class="tbar"><div><b>No trip running</b><div class="mut">Start a trip when you leave for field work. Your route and distance are recorded until you end it. <a onclick="trackSetup()" style="cursor:pointer">Phone tracking app setup</a></div></div><span class="sp"></span><button class="btn" onclick="tripStartForm()">Start trip</button></div>`:'')}
 function tripStartForm(){form('Start trip',[{k:'vehicle',l:'Travelling by',type:'select',opts:['Two-wheeler','Car','Company vehicle','Public transport','Other']},{k:'odo',l:'Odometer reading at start (km, optional)',type:'number'},{k:'place',l:'Starting from (e.g. Office, Home)',def:'Office'}],null,
  async b=>{$('#msave').disabled=true;$('#msave').textContent='Getting GPS...';try{Object.assign(b,await gpsNow());const r=await post('/api/trips/start',b);TRK.trip=r.trip;TRK.lastSent=Date.now();trkWatch();closeM();toast('Trip started - tracking your route');refresh()}
  catch(e){if(e.message&&!e.message.includes('Please log'))toast(e.message,1)}finally{const m=$('#msave');if(m){m.disabled=false;m.textContent='Save'}}},
@@ -414,18 +414,18 @@ function tripEndForm(){form('End trip',[{k:'odo',l:'Odometer reading at end (km,
   const r=await post('/api/trips/end',b);trkStop();TRK.trip=null;closeM();toast('Trip '+r.trip_no+' ended - '+km(r.km));refresh()}catch(e){}finally{const m=$('#msave');if(m){m.disabled=false;m.textContent='Save'}}})}
 function tripTable(rows){return table([{l:'Trip',f:r=>esc(r.trip_no)+'<div class="mut">'+esc(r.trip_date)+'</div>'},{l:'Salesperson',k:'salesperson'},
  {l:'Start',f:r=>`${tm(r.started_at)} ${esc(r.start_place||'')} ${mapLink(r.start_lat,r.start_lng)}`},{l:'End',f:r=>r.ended_at?`${tm(r.ended_at)} ${esc(r.end_place||'')} ${mapLink(r.end_lat,r.end_lng)}`:pill('Running')},
- {l:'Visits',r:1,k:'visits'},{l:'GPS km',r:1,f:r=>`<b>${km(r.gps_km)}</b>`},{l:'Odometer km',r:1,f:r=>r.odo_km!=null?km(r.odo_km):''},{l:'Duration',r:1,f:r=>hm(r.hours)},{l:'Vehicle',k:'vehicle'}],rows,1)}
+ {l:'Visits',r:1,k:'visits'},{l:'Distance',r:1,f:r=>`<b>${km(r.km)}</b><div class="mut">${r.road_km!=null?'road':'GPS'}</div>`},{l:'Odometer km',r:1,f:r=>r.odo_km!=null?km(r.odo_km):''},{l:'Duration',r:1,f:r=>hm(r.hours)},{l:'Vehicle',k:'vehicle'}],rows,1)}
 function bindTrips(sel,rows){document.querySelectorAll(sel+' tr.click').forEach(tr=>tr.onclick=()=>tripView(rows[tr.dataset.i].id))}
 async function travel(){const days=window._tDays??7,uid=window._tUser||'';const rows=await api(`/api/trips?days=${days}`+(uid?`&user_id=${uid}`:''));
- const tot=rows.reduce((a,r)=>a+(+r.gps_km||0),0);
+ const tot=rows.reduce((a,r)=>a+(+r.km||0),0);
  $('#view').innerHTML=`<h2>Travel / Distance</h2><div id="tripbar"></div><div class="bar"><select style="width:auto" onchange="window._tDays=+this.value;travel()">${[[1,'Today'],[7,'Last 7 days'],[30,'Last 30 days'],[90,'Last 90 days'],[0,'All']].map(([v,t])=>`<option value="${v}" ${v===days?'selected':''}>${t}</option>`).join('')}</select>
  <select style="width:auto" onchange="window._tUser=this.value;travel()"><option value="">All salespeople</option>${USERS.map(x=>`<option value="${x.id}" ${String(x.id)===String(uid)?'selected':''}>${esc(x.name)}</option>`).join('')}</select>
- <span class="sp"></span><span class="mut">${rows.length} trips · <b>${km(tot)}</b> GPS distance</span></div>
- <div class="charts"><div class="card cbox"><div class="ctitle">Daily distance travelled</div><div class="csub">GPS km per day${uid?'':' (all salespeople)'}</div><div id="chDaily"></div></div>
- <div class="card cbox"><div class="ctitle">Distance by salesperson</div><div class="csub">GPS km in the selected period</div><div id="chPerson"></div></div></div>
+ <span class="sp"></span><span class="mut">${rows.length} trips · <b>${km(tot)}</b> travelled</span></div>
+ <div class="charts"><div class="card cbox"><div class="ctitle">Daily distance travelled</div><div class="csub">km per day${uid?'':' (all salespeople)'}</div><div id="chDaily"></div></div>
+ <div class="card cbox"><div class="ctitle">Distance by salesperson</div><div class="csub">km in the selected period</div><div id="chPerson"></div></div></div>
  <div class="sec"><h4>Salesperson summary</h4><div id="tsum"></div></div>
  <div class="sec"><h4>Trips</h4><div id="tlist">${tripTable(rows)}</div></div>
- <div class="mut" style="margin-top:10px">GPS km adds up the straight-line distance between recorded points, so it can read a little lower than the actual road distance. Enter odometer readings at the start and end of the trip to compare.</div>`;
+ <div class="mut" style="margin-top:10px">Distance = road km from Google (snapped to roads, like Google Timeline) when available, otherwise GPS km (straight lines between points, reads a little lower). For tracking while the phone is locked, set up the <a onclick="trackSetup()" style="cursor:pointer">phone tracking app</a>.</div>`;
  bindTrips('#tlist',rows);tripBar();distCharts(rows,days)}
 function loadLeaflet(){if(window.L)return Promise.resolve();return new Promise((ok,no)=>{const c=document.createElement('link');c.rel='stylesheet';c.href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';document.head.appendChild(c);
  const j=document.createElement('script');j.src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';j.onload=ok;j.onerror=no;document.head.appendChild(j)})}
@@ -433,14 +433,14 @@ async function tripView(id){const t=await api('/api/trips/'+id);const pts=t.poin
  const row=(a,b)=>b?`<div><span class="mut">${a}</span><br>${b}</div>`:'';
  const gUrl=pts.length>1?'https://www.google.com/maps/dir/'+[pts[0],...pts.filter(p=>p.kind==='visit').slice(0,8),pts[pts.length-1]].map(p=>p.lat+','+p.lng).join('/'):'';
  $('#mbody').innerHTML=`<h3>Trip ${esc(t.trip_no)} - ${esc(t.salesperson)} ${t.status==='Active'?pill('Running'):''}</h3><div class="mut">${esc(t.trip_date)} · ${esc(t.vehicle||'')}</div>
- <div class="kpis" style="margin-top:12px"><div class="kpi">GPS distance<b>${km(t.gps_km)}</b></div><div class="kpi">Odometer distance<b>${t.odo_km!=null?km(t.odo_km):'-'}</b></div><div class="kpi">Duration<b>${hm(t.hours)}</b></div><div class="kpi a">Visits<b>${t.visits}</b></div></div>
+ <div class="kpis" style="margin-top:12px"><div class="kpi">${t.road_km!=null?'Road distance (Google)':'GPS distance'}<b>${km(t.km)}</b>${t.road_km!=null?`<span class="mut">GPS ${km(t.gps_km)}</span>`:''}</div><div class="kpi">Odometer distance<b>${t.odo_km!=null?km(t.odo_km):'-'}</b></div><div class="kpi">Duration<b>${hm(t.hours)}</b></div><div class="kpi a">Visits<b>${t.visits}</b></div></div>
  <div class="grid">${row('Start',`${tm(t.started_at)} · ${esc(t.start_place||'')} ${mapLink(t.start_lat,t.start_lng)}${t.start_odo?' · odo '+esc(t.start_odo):''}`)}
  ${row('End',t.ended_at?`${tm(t.ended_at)} · ${esc(t.end_place||'')} ${mapLink(t.end_lat,t.end_lng)}${t.end_odo?' · odo '+esc(t.end_odo):''}`:'Still running')}${row('Remarks',esc(t.remarks||''))}</div>
  <div id="tmap" style="height:380px;border-radius:8px;margin-top:14px;border:1px solid var(--line)"></div>
  <div class="sec"><h4>Route stops</h4>${table([{l:'Time',f:p=>tm(p.ts)},{l:'Point',f:p=>({start:'🟢 Start',end:'🔴 End',visit:'🔵 Visit',track:'· On the way'})[p.kind]||p.kind},
  {l:'Place / party',f:p=>esc(p.kind==='visit'?(p.party||''):(p.label||''))+(p.visit_no?' <span class="mut">'+esc(p.visit_no)+'</span>':'')},{l:'Outcome',k:'outcome'},{l:'Location',f:p=>mapLink(p.lat,p.lng)}],pts.filter(p=>p.kind!=='track').concat([]))}
  <div class="mut" style="margin-top:6px">${pts.filter(p=>p.kind==='track').length} on-the-way GPS points recorded.</div></div>
- <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>${gUrl?`<a class="btn ghost" style="text-decoration:none" target="_blank" href="${gUrl}">Open route in Google Maps</a>`:''}</div>`;openM();
+ <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>${t.status!=='Active'&&(has('admin')||t.user_id===ME.id)?`<button class="btn ghost" onclick="roadKm(${t.id})">${t.road_km!=null?'Recalculate':'Calculate'} road km (Google)</button>`:''}${gUrl?`<a class="btn ghost" style="text-decoration:none" target="_blank" href="${gUrl}">Open route in Google Maps</a>`:''}</div>`;openM();
  if(!pts.length){$('#tmap').innerHTML='<div class="mut" style="padding:20px">No GPS points recorded.</div>';return}
  try{await loadLeaflet();const m=L.map('tmap');L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(m);
   const ll=pts.map(p=>[+p.lat,+p.lng]);L.polyline(ll,{color:'#4C6F87',weight:4}).addTo(m);
@@ -448,6 +448,22 @@ async function tripView(id){const t=await api('/api/trips/'+id);const pts=t.poin
   pts.forEach(p=>{if(p.kind==='track')return;L.circleMarker([+p.lat,+p.lng],{radius:8,color:'#fff',weight:2,fillColor:col[p.kind]||'#555',fillOpacity:1}).addTo(m).bindPopup(`<b>${({start:'Start',end:'End',visit:'Visit'})[p.kind]}</b> ${tm(p.ts)}<br>${esc(p.party||p.label||'')}`)});
   m.fitBounds(L.latLngBounds(ll).pad(.15),{maxZoom:15})}catch(e){$('#tmap').innerHTML='<div class="mut" style="padding:20px">Map could not load. Use "Open route in Google Maps".</div>'}}
 
+
+async function roadKm(id){try{const r=await post(`/api/trips/${id}/road-km`);toast('Road distance: '+km(r.road_km));tripView(id);if(location.hash==='#travel')travel()}catch(e){}}
+async function trackSetup(uid,regen){const r=await api('/api/tracking-setup?'+(uid?'user_id='+uid+'&':'')+(regen?'regen=1':''));
+ const cp=(id,v)=>`<div style="display:flex;gap:6px;align-items:center"><input id="${id}" readonly value="${esc(v)}" style="font-family:monospace"><button class="btn sm ghost" onclick="navigator.clipboard.writeText($('#${id}').value);toast('Copied')">Copy</button></div>`;
+ $('#mbody').innerHTML=`<h3>Phone tracking setup - ${esc(r.name)}</h3>
+ <p class="mut" style="margin-top:0">Tracks the route in the background, even when the phone is locked (like Google Timeline). Install it once on the salesperson's phone.</p>
+ <div class="grid"><div><label>Server URL</label>${cp('tsu',r.server_url)}</div><div><label>Device identifier (keep private)</label>${cp('tsd',r.device_id)}</div></div>
+ <div class="sec"><h4>Steps on the phone</h4><ol style="margin:0;padding-left:20px;line-height:1.8">
+ <li>Install <b>Traccar Client</b> from the Play Store (Android) or App Store (iPhone). It is free.</li>
+ <li>Open it and set <b>Device identifier</b> = the ID above, and <b>Server URL</b> = the URL above.</li>
+ <li>Set <b>Location accuracy</b> = High, <b>Frequency</b> = 60 seconds, <b>Distance</b> = 100 metres.</li>
+ <li>Allow location permission <b>"Allow all the time"</b>, and turn off battery optimisation for Traccar Client (Android: Settings → Apps → Traccar Client → Battery → Unrestricted).</li>
+ <li>Switch <b>Service status</b> ON when leaving for field work, and OFF at the end of the day.</li></ol></div>
+ <div class="sec"><h4>How it works</h4><div class="mut" style="line-height:1.6">The first location of the day starts a trip automatically. Visits marked in this app are added to the same trip. Tap <b>End trip</b> in this app at the end of the day; if forgotten, the trip closes automatically the next day.
+ ${r.road_km?'Road distance is calculated by Google when the trip ends.':'<b>Road distance needs GOOGLE_MAPS_API_KEY in Vercel</b> - until then the app shows GPS km.'}</div></div>
+ <div class="mfoot">${has('admin')?`<button class="btn ghost" onclick="if(confirm('Create a new ID? The old one stops working and the phone must be updated.'))trackSetup(${uid||0},1)">New ID</button>`:''}<button class="btn" onclick="closeM()">Done</button></div>`;openM()}
 /* ---------- distance analysis charts (inline SVG, single hue) ---------- */
 const CH_BAR='#2F6A9E',CH_INK='#15181B',CH_MUT='#6b7280',CH_GRID='#e6eaee';
 function chTip(){let t=$('#chtip');if(!t){t=document.createElement('div');t.id='chtip';t.className='chtip';document.body.appendChild(t)}return t}
@@ -459,7 +475,7 @@ const iso=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+Stri
 function distCharts(rows,days){
  if($('#chtip'))$('#chtip').style.display='none';
  // daily series: every date in range (zero-filled)
- const byDay={};rows.forEach(r=>{byDay[r.trip_date]=byDay[r.trip_date]||{km:0,trips:0,visits:0};const b=byDay[r.trip_date];b.km+=+r.gps_km||0;b.trips++;b.visits+=+r.visits||0});
+ const byDay={};rows.forEach(r=>{byDay[r.trip_date]=byDay[r.trip_date]||{km:0,trips:0,visits:0};const b=byDay[r.trip_date];b.km+=+r.km||0;b.trips++;b.visits+=+r.visits||0});
  let dates=[];if(days>0){const t=new Date(today()+'T00:00:00');for(let i=Math.min(days,90)-1;i>=0;i--){const d=new Date(t);d.setDate(t.getDate()-i);dates.push(iso(d))}}
  else dates=Object.keys(byDay).sort().slice(-60);
  const W=560,H=240,L=44,R=10,T=14,B=34,pw=W-L-R,ph=H-T-B;
@@ -478,24 +494,24 @@ function distCharts(rows,days){
  $('#chDaily').innerHTML=`<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Daily GPS km">${g}<line x1="${L}" x2="${W-R}" y1="${T+ph}" y2="${T+ph}" stroke="#c9d0d6"/>${bars}${lbl}${peakLbl}<text x="12" y="${T+ph/2}" transform="rotate(-90 12 ${T+ph/2})" text-anchor="middle" font-size="10" fill="${CH_MUT}">km</text></svg>`;
  chHover($('#chDaily svg'));
  // per salesperson
- const per={};rows.forEach(r=>{const k=r.salesperson||'-';per[k]=per[k]||{name:k,km:0,trips:0,visits:0,odo:0,odoTrips:0,hours:0};const p=per[k];p.km+=+r.gps_km||0;p.trips++;p.visits+=+r.visits||0;p.hours+=+r.hours||0;if(r.odo_km!=null){p.odo+=+r.odo_km;p.odoTrips++}});
+ const per={};rows.forEach(r=>{const k=r.salesperson||'-';per[k]=per[k]||{name:k,km:0,trips:0,visits:0,odo:0,odoTrips:0,hours:0};const p=per[k];p.km+=+r.km||0;p.trips++;p.visits+=+r.visits||0;p.hours+=+r.hours||0;if(r.odo_km!=null){p.odo+=+r.odo_km;p.odoTrips++}});
  const ps=Object.values(per).sort((a,b)=>b.km-a.km);const pmx=niceMax(ps[0].km),rh=30,PL=110,PR=60,PH=ps.length*rh+10,PW=560,pw2=PW-PL-PR;
  let pb='';ps.forEach((p,i)=>{const y=6+i*rh,w=p.km>0?Math.max(2,pw2*p.km/pmx):0,bh=16;
-  const tip=`<b>${esc(p.name)}</b><br>${km(p.km)} GPS<br>${p.trips} trips · ${p.visits} visits<br>${p.visits?km(p.km/p.visits)+' per visit':'no visits'}`;
+  const tip=`<b>${esc(p.name)}</b><br>${km(p.km)}<br>${p.trips} trips · ${p.visits} visits<br>${p.visits?km(p.km/p.visits)+' per visit':'no visits'}`;
   pb+=`<text x="${PL-8}" y="${y+bh/2+4}" text-anchor="end" font-size="11" fill="${CH_INK}">${esc(p.name.length>15?p.name.slice(0,14)+'…':p.name)}</text>`;
   if(w)pb+=`<path d="M${PL},${y}H${PL+w-Math.min(4,w)}q${Math.min(4,w)},0 ${Math.min(4,w)},${Math.min(4,w)}V${y+bh-Math.min(4,w)}q0,${Math.min(4,w)} -${Math.min(4,w)},${Math.min(4,w)}H${PL}Z" fill="${CH_BAR}"/>`;
   pb+=`<text x="${PL+w+6}" y="${y+bh/2+4}" font-size="11" fill="${CH_INK}">${Math.round(p.km*10)/10} km</text>`;
   pb+=`<rect x="0" y="${y-6}" width="${PW}" height="${rh}" fill="transparent" data-tip="${esc(tip)}"/>`});
  $('#chPerson').innerHTML=`<svg viewBox="0 0 ${PW} ${PH}" width="100%" role="img" aria-label="GPS km by salesperson"><line x1="${PL}" x2="${PL}" y1="0" y2="${PH-4}" stroke="#c9d0d6"/>${pb}</svg>`;
  chHover($('#chPerson svg'));
- $('#tsum').innerHTML=table([{l:'Salesperson',k:'name'},{l:'Trips',r:1,k:'trips'},{l:'Visits',r:1,k:'visits'},{l:'GPS km',r:1,f:p=>`<b>${km(p.km)}</b>`},
+ $('#tsum').innerHTML=table([{l:'Salesperson',k:'name'},{l:'Trips',r:1,k:'trips'},{l:'Visits',r:1,k:'visits'},{l:'Distance',r:1,f:p=>`<b>${km(p.km)}</b>`},
   {l:'Odometer km',r:1,f:p=>p.odoTrips?km(p.odo)+` <span class="mut">(${p.odoTrips} trip${p.odoTrips==1?'':'s'})</span>`:''},{l:'Avg km / trip',r:1,f:p=>km(p.km/p.trips)},
   {l:'Km per visit',r:1,f:p=>p.visits?km(p.km/p.visits):'-'},{l:'Time on road',r:1,f:p=>hm(p.hours)}],ps)}
 /* ---------- users & settings ---------- */
 const ROLES='admin, sales, approver, production, dispatch';
 async function users(){USERS=await api('/api/users');
  $('#view').innerHTML=`<h2>Users</h2><div class="bar"><span class="mut">Roles: ${ROLES} (comma separated, a user can have more than one)</span><span class="sp"></span><button class="btn" onclick="userForm()">+ New user</button></div>
- ${table([{l:'Name',k:'name'},{l:'Email',k:'email'},{l:'Mobile',k:'mobile'},{l:'Roles',k:'roles'},{l:'Active',f:r=>r.active?'Yes':'No'}],USERS,1)}`;bindRows(USERS,r=>userForm(r))}
+ ${table([{l:'Name',k:'name'},{l:'Email',k:'email'},{l:'Mobile',k:'mobile'},{l:'Roles',k:'roles'},{l:'Active',f:r=>r.active?'Yes':'No'},{l:'',f:r=>`<button class="btn sm ghost" onclick="event.stopPropagation();trackSetup(${r.id})">Tracking setup</button>`}],USERS,1)}`;bindRows(USERS,r=>userForm(r))}
 function userForm(r){form(r?r.name:'New user',[{k:'name',l:'Name'},{k:'email',l:'Email (login)'},{k:'mobile',l:'Mobile'},{k:'roles',l:'Roles',def:'sales'},{k:'active',l:'Active',type:'check'},{k:'password',l:r?'New password (blank = keep)':'Password',type:'password'}],r,
  async b=>{if(!b.password)delete b.password;r?await put('/api/users/'+r.id,b):await post('/api/users',b);closeM();toast('Saved');users()})}
 async function set(){SET=await api('/api/settings');const F=[{k:'company_name',l:'Company name'},{k:'company_gstin',l:'Company GSTIN'},{k:'company_phone',l:'Phone'},{k:'company_email',l:'Email'},
