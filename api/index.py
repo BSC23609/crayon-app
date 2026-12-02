@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C21"
+BUILD = "C22"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -147,6 +147,10 @@ CREATE TABLE IF NOT EXISTS petty_cash (id SERIAL PRIMARY KEY, entry_date DATE NO
   account_head TEXT, receipt NUMERIC(12,2) DEFAULT 0, expense NUMERIC(12,2) DEFAULT 0, remarks TEXT, source TEXT DEFAULT 'app',
   import_key TEXT UNIQUE, created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS petty_cash_date ON petty_cash(entry_date);
+CREATE TABLE IF NOT EXISTS order_payments (id SERIAL PRIMARY KEY, order_id INT REFERENCES orders(id) ON DELETE CASCADE,
+  pay_date DATE NOT NULL DEFAULT CURRENT_DATE, amount NUMERIC(14,2) NOT NULL, mode TEXT, reference TEXT, note TEXT,
+  created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS order_payments_order ON order_payments(order_id);
 """
 
 DEFAULT_SETTINGS = {
@@ -240,17 +244,21 @@ def check_pw(pw, stored):
         return False
 
 
-def make_token(uid):
-    payload = f"{uid}.{int(time.time()) + 7 * 86400}"
-    return payload + "." + hmac.new(SECRET.encode(), payload.encode(), "sha256").hexdigest()
+def _sig(uid, exp, pw_hash):
+    # the password hash is part of the signature -> changing / resetting a password logs out every other device
+    return hmac.new(SECRET.encode(), f"{uid}.{exp}.{(pw_hash or '')[-16:]}".encode(), "sha256").hexdigest()
+
+
+def make_token(uid, pw_hash):
+    exp = int(time.time()) + 7 * 86400
+    return f"{uid}.{exp}.{_sig(uid, exp, pw_hash)}"
 
 
 def read_token(tok):
     try:
         uid, exp, sig = tok.split(".")
-        good = hmac.new(SECRET.encode(), f"{uid}.{exp}".encode(), "sha256").hexdigest()
-        if hmac.compare_digest(good, sig) and int(exp) > time.time():
-            return int(uid)
+        if int(exp) > time.time():
+            return int(uid), int(exp), sig
     except Exception:
         pass
     return None
@@ -262,10 +270,11 @@ def roles_of(u):
 
 def user(request: Request, c=Depends(db)):
     ensure_schema(c)
-    uid = read_token(request.cookies.get(COOKIE, ""))
-    u = uid and c.execute("SELECT id,name,email,mobile,roles,active FROM users WHERE id=%s", (uid,)).fetchone()
-    if not u or not u["active"]:
+    t = read_token(request.cookies.get(COOKIE, ""))
+    u = t and c.execute("SELECT id,name,email,mobile,roles,active,pw_hash FROM users WHERE id=%s", (t[0],)).fetchone()
+    if not u or not u["active"] or not hmac.compare_digest(_sig(t[0], t[1], u["pw_hash"]), t[2]):
         raise HTTPException(401, "Please log in")
+    u.pop("pw_hash")
     u["role_set"] = roles_of(u)
     return u
 
@@ -315,7 +324,7 @@ async def login(request: Request, c=Depends(db)):
     if not u or not check_pw(b.get("password") or "", u["pw_hash"]):
         raise HTTPException(401, "Wrong email or password")
     r = JSONResponse({"ok": True, "name": u["name"]})
-    r.set_cookie(COOKIE, make_token(u["id"]), max_age=7 * 86400, httponly=True, samesite="lax",
+    r.set_cookie(COOKIE, make_token(u["id"], u["pw_hash"]), max_age=7 * 86400, httponly=True, samesite="lax",
                  secure=request.url.scheme == "https")
     return r
 
@@ -376,11 +385,12 @@ async def forgot(request: Request, c=Depends(db)):
     if not WA_READY:
         raise HTTPException(503, NOT_SET)
     u = c.execute("SELECT id,name,mobile FROM users WHERE email=%s AND active", (email,)).fetchone()
+    generic = {"ok": True, "message": "If this email is registered with a WhatsApp number, a 6-digit code has been sent to it."}
     if not u:
-        raise HTTPException(404, "No active user with this email")
+        return generic
     num = wa_number(u["mobile"])
     if not num:
-        raise HTTPException(400, "No valid mobile number on your account. Ask your admin to add it in Admin > Users.")
+        return generic
     recent = c.execute("SELECT count(*) n FROM password_resets WHERE user_id=%s AND created_at > now() - interval '15 minutes'",
                        (u["id"],)).fetchone()["n"]
     if recent >= 3:
@@ -433,8 +443,12 @@ async def change_pw(request: Request, u=Depends(user), c=Depends(db)):
         raise HTTPException(400, "Current password is wrong")
     if len(b.get("new") or "") < 6:
         raise HTTPException(400, "New password must be at least 6 characters")
-    c.execute("UPDATE users SET pw_hash=%s WHERE id=%s", (hash_pw(b["new"]), u["id"]))
-    return {"ok": True}
+    h = hash_pw(b["new"])
+    c.execute("UPDATE users SET pw_hash=%s WHERE id=%s", (h, u["id"]))
+    r = JSONResponse({"ok": True})   # keep this device logged in, other devices are logged out
+    r.set_cookie(COOKIE, make_token(u["id"], h), max_age=7 * 86400, httponly=True, samesite="lax",
+                 secure=request.url.scheme == "https")
+    return r
 
 
 # ---------------------------------------------------------------- masters
@@ -695,8 +709,9 @@ def approval_reasons(c, q, advance, exclude_order=None, items=None):
         why.append(f"Discount {q['discount_pct']}% is above the {s.get('max_discount_pct')}% limit")
     cust = c.execute("SELECT credit_limit FROM customers WHERE id=%s", (q["customer_id"],)).fetchone()
     # unpaid = every order not Rejected/Closed (Dispatched counts until the order is Closed after payment)
-    open_bal = c.execute("SELECT coalesce(sum(total-advance),0) b FROM orders WHERE customer_id=%s AND status NOT IN "
-                         "('Rejected','Closed') AND id<>%s", (q["customer_id"], exclude_order or 0)).fetchone()["b"]
+    open_bal = c.execute("SELECT coalesce(sum(o.total-o.advance-coalesce((SELECT sum(p.amount) FROM order_payments p WHERE p.order_id=o.id),0)),0) b"
+                         " FROM orders o WHERE o.customer_id=%s AND o.status NOT IN ('Rejected','Closed') AND o.id<>%s",
+                         (q["customer_id"], exclude_order or 0)).fetchone()["b"]
     exposure = D(open_bal) + D(q["total"]) - D(advance)
     limit = D(cust["credit_limit"])
     if exposure > limit:
@@ -719,6 +734,8 @@ async def convert(rid: int, request: Request, u=Depends(user), c=Depends(db)):
                         (q["quote_no"], q["enquiry_id"], q["enquiry_id"])).fetchone()
         if dup:
             raise HTTPException(400, f"Sales order {dup['so_no']} already exists for this quotation / enquiry")
+        if D(b.get("advance")) < 0 or D(b.get("advance")) > D(q["total"]):
+            raise HTTPException(400, f"Advance must be between 0 and the order total Rs {D(q['total']):,.2f}")
         why = approval_reasons(c, q, b.get("advance"), items=q.get("items"))
         st = "Pending Approval" if why else "Approved"
         o = c.execute("INSERT INTO orders(so_no,quote_id,customer_id,delivery_date,customer_po,total,advance,status,"
@@ -737,8 +754,8 @@ async def convert(rid: int, request: Request, u=Depends(user), c=Depends(db)):
 
 @app.get("/api/orders")
 def orders(status: str = "", u=Depends(user), c=Depends(db)):
-    q = ("SELECT o.*, cu.name customer, qt.quote_no, qt.rev FROM orders o JOIN customers cu ON cu.id=o.customer_id "
-         "LEFT JOIN quotes qt ON qt.id=o.quote_id")
+    q = ("SELECT o.*, cu.name customer, qt.quote_no, qt.rev, o.total-o.advance-coalesce((SELECT sum(p.amount) FROM order_payments p"
+         " WHERE p.order_id=o.id),0) balance FROM orders o JOIN customers cu ON cu.id=o.customer_id LEFT JOIN quotes qt ON qt.id=o.quote_id")
     args = ()
     if status:
         q += " WHERE o.status=%s"
@@ -759,7 +776,48 @@ def order(rid: int, u=Depends(user), c=Depends(db)):
         " FROM order_items oi WHERE order_id=%s ORDER BY sort", (rid,)).fetchall()
     o["cutting"] = c.execute("SELECT * FROM cutting WHERE order_id=%s ORDER BY id", (rid,)).fetchall()
     o["dispatches"] = c.execute("SELECT * FROM dispatches WHERE order_id=%s ORDER BY id", (rid,)).fetchall()
+    o["payments"] = c.execute("SELECT p.*, us.name by_name FROM order_payments p LEFT JOIN users us ON us.id=p.created_by"
+                              " WHERE p.order_id=%s ORDER BY p.pay_date, p.id", (rid,)).fetchall()
+    o["paid"] = D(o["advance"]) + sum((D(p["amount"]) for p in o["payments"]), Decimal(0))
+    o["balance"] = D(o["total"]) - o["paid"]
+    o["needs_production"] = any(D(i["length_ft"]) > 0 for i in o["items"])
     return o
+
+
+def close_if_paid(c, oid):
+    """A fully dispatched order whose balance is paid is Closed automatically."""
+    c.execute("UPDATE orders o SET status='Closed' WHERE o.id=%s AND o.status='Dispatched' AND o.total-o.advance-"
+              "coalesce((SELECT sum(p.amount) FROM order_payments p WHERE p.order_id=o.id),0) <= 0.5", (oid,))
+
+
+@app.post("/api/orders/{rid}/payments")
+async def add_payment(rid: int, request: Request, u=Depends(user), c=Depends(db)):
+    need(u, "sales", "accounts")
+    b = await request.json()
+    amt = D(b.get("amount"))
+    if amt <= 0:
+        raise HTTPException(400, "Enter the amount received")
+    with c.transaction():
+        o = order(rid, u, c)
+        if o["status"] in ("Rejected", "Pending Approval"):
+            raise HTTPException(400, f"Order is {o['status']}")
+        if amt > o["balance"] + Decimal("0.5"):
+            raise HTTPException(400, f"Amount is more than the balance Rs {o['balance']:,.2f}")
+        c.execute("INSERT INTO order_payments(order_id,pay_date,amount,mode,reference,note,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s)",
+                  (rid, b.get("pay_date") or today_ist(), amt, b.get("mode"), b.get("reference"), b.get("note"), u["id"]))
+        close_if_paid(c, rid)
+    return order(rid, u, c)
+
+
+@app.delete("/api/payments/{pid}")
+def del_payment(pid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    with c.transaction():
+        p = c.execute("DELETE FROM order_payments WHERE id=%s RETURNING order_id", (pid,)).fetchone()
+        if p:   # reopen a Closed order if money is now due again
+            c.execute("UPDATE orders o SET status='Dispatched' WHERE o.id=%s AND o.status='Closed' AND o.total-o.advance-"
+                      "coalesce((SELECT sum(x.amount) FROM order_payments x WHERE x.order_id=o.id),0) > 0.5", (p["order_id"],))
+    return {"ok": True}
 
 
 @app.post("/api/orders/{rid}/approve")
@@ -783,6 +841,10 @@ async def update_order(rid: int, request: Request, u=Depends(user), c=Depends(db
                       " WHERE o.id=%s FOR UPDATE OF o", (rid,)).fetchone()
         if not o:
             raise HTTPException(404, "Order not found")
+        if "advance" in b:
+            paid = c.execute("SELECT coalesce(sum(amount),0) v FROM order_payments WHERE order_id=%s", (rid,)).fetchone()["v"]
+            if D(b.get("advance")) < 0 or D(b.get("advance")) + D(paid) > D(o["total"]):
+                raise HTTPException(400, f"Advance + payments cannot be more than the order total Rs {D(o['total']):,.2f}")
         row = upsert(c, "orders", ["delivery_date", "customer_po", "advance", "site_address", "notes"], b, rid)
         if "advance" in b and D(b.get("advance")) < D(o["advance"]) and o["status"] not in ("Pending Approval", "Rejected"):
             # advance reduced after approval -> check again; no way around the approval by editing the advance
@@ -809,6 +871,14 @@ async def order_status(rid: int, request: Request, u=Depends(user), c=Depends(db
         raise HTTPException(404, "Order not found")
     if cur["status"] not in allowed[st]:
         raise HTTPException(400, f"Order is {cur['status']} - cannot move to {st}")
+    if st == "Closed":
+        o = order(rid, u, c)
+        if o["balance"] > Decimal("0.5"):
+            raise HTTPException(400, f"Rs {o['balance']:,.2f} is still due - record the payment first")
+    if st == "Ready":
+        o = order(rid, u, c)
+        if c.execute("SELECT 1 FROM job_cards WHERE order_id=%s AND status<>'Done'", (rid,)).fetchone():
+            raise HTTPException(400, "Some job cards of this order are not Done yet")
     c.execute("UPDATE orders SET status=%s WHERE id=%s", (st, rid))
     return {"ok": True}
 
@@ -909,6 +979,10 @@ async def create_dispatch(rid: int, request: Request, u=Depends(user), c=Depends
         o = order(rid, u, c)
         if o["status"] in ("Pending Approval", "Rejected", "Closed"):
             raise HTTPException(400, f"Order is {o['status']} - cannot dispatch")
+        if o["needs_production"] and o["status"] not in ("Ready",) and not o["dispatches"]:
+            raise HTTPException(400, "Production is not finished - mark the job cards Done (order becomes Ready) before dispatch")
+        if c.execute("SELECT 1 FROM job_cards WHERE order_id=%s AND status<>'Done'", (rid,)).fetchone():
+            raise HTTPException(400, "Some job cards of this order are not Done yet")
         if not (b.get("vehicle_no") or "").strip():
             raise HTTPException(400, "Vehicle number is required")
         want = {int(i["order_item_id"]): i.get("pcs") for i in b.get("items") or []}
@@ -937,6 +1011,7 @@ async def create_dispatch(rid: int, request: Request, u=Depends(user), c=Depends
                          (rid, rid)).fetchone()["b"]
         if D(left) <= 0:
             c.execute("UPDATE orders SET status='Dispatched' WHERE id=%s", (rid,))
+            close_if_paid(c, rid)
     return dispatch(d["id"], u, c)
 
 
@@ -1576,9 +1651,26 @@ def petty(month: str = "", u=Depends(user), c=Depends(db)):
     names = [r["v"] for r in c.execute("SELECT DISTINCT given_to v FROM petty_cash WHERE given_to IS NOT NULL ORDER BY 1")]
     hl = [r["v"] for r in c.execute("SELECT value v FROM list_items WHERE list='pc_head' ORDER BY sort, value")]
     hl += [r["v"] for r in c.execute("SELECT DISTINCT account_head v FROM petty_cash WHERE account_head IS NOT NULL ORDER BY 1") if r["v"] not in hl]
-    return {"month": month, "opening": opening, "receipts": sum(r["receipt"] or 0 for r in rows),
+    return {"month": month, "opening": opening, "locked_until": settings(c).get("petty_locked_until") or "", "receipts": sum(r["receipt"] or 0 for r in rows),
             "expenses": sum(r["expense"] or 0 for r in rows), "closing": bal, "rows": rows, "heads": heads, "people": people,
             "months": months, "names": names, "head_list": hl}
+
+
+def petty_lock_check(c, *dates):
+    lock = settings(c).get("petty_locked_until") or ""
+    for d in dates:
+        if lock and d and str(d)[:10] <= lock:
+            raise HTTPException(400, f"Petty cash is locked up to {dt.date.fromisoformat(lock):%d-%m-%Y}. Ask admin to unlock the month.")
+
+
+@app.post("/api/pettycash/lock")
+async def petty_lock(request: Request, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    until = ((await request.json()).get("until") or "")[:10]
+    if until:
+        dt.date.fromisoformat(until)
+    c.execute("INSERT INTO settings(key,val) VALUES('petty_locked_until',%s) ON CONFLICT(key) DO UPDATE SET val=EXCLUDED.val", (until,))
+    return {"ok": True, "locked_until": until}
 
 
 @app.post("/api/pettycash")
@@ -1596,7 +1688,10 @@ async def petty_save(request: Request, rid: int = None, u=Depends(user), c=Depen
         b[k] = (b.get(k) or "").strip().upper() or None
     with c.transaction():
         if rid:
+            old = c.execute("SELECT entry_date FROM petty_cash WHERE id=%s", (rid,)).fetchone()
+            petty_lock_check(c, b["entry_date"], old and old["entry_date"])
             return upsert(c, "petty_cash", PC_F, b, rid)
+        petty_lock_check(c, b["entry_date"])
         b["created_by"] = u["id"]
         return upsert(c, "petty_cash", PC_F + ["created_by"], b)
 
@@ -1604,6 +1699,8 @@ async def petty_save(request: Request, rid: int = None, u=Depends(user), c=Depen
 @app.delete("/api/pettycash/{rid}")
 def petty_del(rid: int, u=Depends(user), c=Depends(db)):
     need(u, "accounts")
+    old = c.execute("SELECT entry_date FROM petty_cash WHERE id=%s", (rid,)).fetchone()
+    petty_lock_check(c, old and old["entry_date"])
     c.execute("DELETE FROM petty_cash WHERE id=%s", (rid,))
     return {"ok": True}
 
@@ -1699,13 +1796,18 @@ def delete_file(fid: int, u=Depends(user), c=Depends(db)):
 # ---------------- coils (JSW invoice + test certificate) and live coil stock
 COIL_F = ["coil_no", "supplier", "works", "invoice_no", "invoice_date", "product", "brand", "thickness", "width_mm", "colour",
           "grade", "coating_gsm", "heat_no", "tc_no", "weight_mt", "rate_pmt", "truck_no", "location", "closed", "remarks"]
+# weight taken from a coil by one job card line: measured (coil in - coil out) when entered, otherwise estimated
+# from the line - KG lines = qty, SQM lines = sqm x thickness (mm) x 7.85 kg (steel)
+USED_KG = ("CASE WHEN l.coil_in_wt IS NOT NULL AND l.coil_out_wt IS NOT NULL THEN greatest(l.coil_in_wt-l.coil_out_wt,0)"
+           " WHEN upper(l.unit)='KG' THEN coalesce(l.qty,0)"
+           " WHEN upper(l.unit)='SQM' THEN coalesce(l.qty,0)*coalesce(l.thickness,k.thickness,0)*7.85 ELSE 0 END")
 COIL_Q = ("SELECT k.id,k.coil_no,k.supplier,k.works,k.invoice_no,k.invoice_date,k.product,k.brand,k.thickness,k.width_mm,k.colour,"
           "k.grade,k.coating_gsm,k.heat_no,k.tc_no,k.weight_mt,k.rate_pmt,k.truck_no,k.location,k.closed,k.remarks,k.file_id,k.created_at,"
           " round(k.weight_mt*1000,1) weight_kg,"
-          " coalesce((SELECT sum(greatest(coalesce(l.coil_in_wt,0)-coalesce(l.coil_out_wt,0),0)) FROM job_card_lines l WHERE l.coil_id=k.id),0) used_kg,"
+          " coalesce((SELECT sum(" + "{USED}" + ") FROM job_card_lines l WHERE l.coil_id=k.id),0) used_kg,"
           " (SELECT count(DISTINCT l.job_card_id) FROM job_card_lines l WHERE l.coil_id=k.id) job_cards,"
           " (SELECT count(*) FROM files f WHERE f.owner_type='coil' AND f.owner_id=k.id) files"
-          " FROM coils k")
+          " FROM coils k").replace("{USED}", USED_KG)
 
 
 def coil_row(r):
@@ -1824,6 +1926,13 @@ def write_jc_lines(c, jid, kind, section_id, lines):
         l["sl"] = l.get("sl") or i + 1
         c.execute(f"INSERT INTO job_card_lines(job_card_id,{','.join(JCL_COLS)},sort) VALUES(%s,{','.join(['%s'] * len(JCL_COLS))},%s)",
                   (jid, *[l.get(k) if l.get(k) != "" else None for k in JCL_COLS], i))
+    # a coil cannot give more than it weighs (2% / 25 kg allowance for scale differences)
+    for k in c.execute("SELECT k.coil_no, k.weight_mt*1000 w, coalesce(sum(" + USED_KG + "),0) used FROM coils k"
+                       " JOIN job_card_lines l ON l.coil_id=k.id WHERE k.id IN (SELECT coil_id FROM job_card_lines WHERE job_card_id=%s"
+                       " AND coil_id IS NOT NULL) GROUP BY k.id", (jid,)).fetchall():
+        if D(k["used"]) > D(k["w"]) * Decimal("1.02") + 25:
+            raise HTTPException(400, f"Coil {k['coil_no']} weighs {D(k['w']):,.0f} kg but its job cards would use {D(k['used']):,.0f} kg."
+                                     " Check the coil number or the weights.")
 
 
 JC_LIST = ("SELECT j.id,j.jc_no,j.jc_date,j.jc_time,j.kind,j.order_id,j.customer_id,coalesce(cu.name,j.customer_name) customer,"
@@ -1836,8 +1945,11 @@ JC_LIST = ("SELECT j.id,j.jc_no,j.jc_date,j.jc_time,j.kind,j.order_id,j.customer
 
 
 @app.get("/api/jobcards")
-def jobcards(status: str = "", kind: str = "", q: str = "", days: int = 30, source: str = "", u=Depends(user), c=Depends(db)):
+def jobcards(status: str = "", kind: str = "", q: str = "", days: int = 30, source: str = "", order_id: int = 0,
+             u=Depends(user), c=Depends(db)):
     sql, args = JC_LIST, []
+    if order_id:
+        sql += " AND j.order_id=%s"; args.append(order_id)
     if status:
         sql += " AND j.status=%s"; args.append(status)
     if kind:
@@ -1847,7 +1959,7 @@ def jobcards(status: str = "", kind: str = "", q: str = "", days: int = 30, sour
     if days:
         sql += " AND j.jc_date >= CURRENT_DATE - %s"; args.append(days)
     if q:
-        sql += " AND (j.jc_no ILIKE %s OR coalesce(cu.name,j.customer_name) ILIKE %s)"; args += [f"%{q}%", f"%{q}%"]
+        sql += " AND (j.jc_no ILIKE %s OR coalesce(cu.name,j.customer_name) ILIKE %s OR o.so_no ILIKE %s)"; args += [f"%{q}%"] * 3
     return c.execute(sql + " ORDER BY j.jc_date DESC, j.id DESC LIMIT 500", args).fetchall()
 
 
@@ -1875,6 +1987,27 @@ def order_lines_for_jc(c, oid, kind):
     return out
 
 
+def refresh_order_from_jobcards(c, oid):
+    """Order status follows its job cards: none -> Approved, any open -> In Production,
+    all Done and every production item covered -> Ready."""
+    if not oid:
+        return
+    o = c.execute("SELECT status FROM orders WHERE id=%s", (oid,)).fetchone()
+    if not o or o["status"] not in ("Approved", "In Production", "Ready"):
+        return
+    jc = c.execute("SELECT count(*) n, count(*) FILTER (WHERE status<>'Done') open FROM job_cards WHERE order_id=%s", (oid,)).fetchone()
+    if jc["n"] == 0:
+        st = "Approved"
+    elif jc["open"]:
+        st = "In Production"
+    else:
+        missing = c.execute("SELECT count(*) n FROM order_items oi WHERE oi.order_id=%s AND coalesce(oi.length_ft,0)>0 AND NOT EXISTS ("
+                            "SELECT 1 FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id WHERE j.order_id=%s AND l.order_item_id=oi.id)",
+                            (oid, oid)).fetchone()["n"]
+        st = "In Production" if missing else "Ready"
+    c.execute("UPDATE orders SET status=%s WHERE id=%s", (st, oid))
+
+
 @app.post("/api/jobcards")
 @app.put("/api/jobcards/{rid}")
 async def save_jobcard(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
@@ -1886,7 +2019,8 @@ async def save_jobcard(request: Request, rid: int = None, u=Depends(user), c=Dep
             if not cur:
                 raise HTTPException(404, "Job card not found")
             kind = cur["kind"]
-            row = upsert(c, "job_cards", JC_F, b, rid)
+            row = upsert(c, "job_cards", JC_F, b, rid) if clean(b, JC_F) else \
+                c.execute("SELECT * FROM job_cards WHERE id=%s", (rid,)).fetchone()
         else:
             kind = b.get("kind") if b.get("kind") in ("sheet", "purlin") else "sheet"
             oid = int(b["order_id"]) if str(b.get("order_id") or "").isdigit() else None
@@ -1909,18 +2043,19 @@ async def save_jobcard(request: Request, rid: int = None, u=Depends(user), c=Dep
         if "lines" in b:
             write_jc_lines(c, row["id"], kind, b.get("section_id") or row.get("section_id"), b["lines"])
         st = c.execute("SELECT status, order_id FROM job_cards WHERE id=%s", (row["id"],)).fetchone()
-        if st["order_id"] and st["status"] == "Done":
-            pend = c.execute("SELECT count(*) n FROM job_cards WHERE order_id=%s AND status<>'Done'", (st["order_id"],)).fetchone()["n"]
-            if pend == 0:
-                c.execute("UPDATE orders SET status='Ready' WHERE id=%s AND status IN ('Approved','In Production')", (st["order_id"],))
+        refresh_order_from_jobcards(c, st["order_id"])
     return jobcard(row["id"], u, c)
 
 
 @app.delete("/api/jobcards/{rid}")
 def delete_jobcard(rid: int, u=Depends(user), c=Depends(db)):
     need(u, "admin")
-    c.execute("DELETE FROM files WHERE owner_type='job_card' AND owner_id=%s", (rid,))
-    c.execute("DELETE FROM job_cards WHERE id=%s", (rid,))
+    with c.transaction():
+        j = c.execute("SELECT order_id FROM job_cards WHERE id=%s", (rid,)).fetchone()
+        c.execute("DELETE FROM files WHERE owner_type='job_card' AND owner_id=%s", (rid,))
+        c.execute("DELETE FROM job_cards WHERE id=%s", (rid,))
+        if j:
+            refresh_order_from_jobcards(c, j["order_id"])
     return {"ok": True}
 
 
@@ -2110,10 +2245,16 @@ def auto_import(c):
                 nk, _ = _imp_coils(c, d.get("coils") or [])
                 npc = _imp_petty(c, d.get("petty_cash") or [])
                 npr = _imp_products(c, d.get("products") or [], d.get("deactivate_codes") or ())
+                c.execute("DELETE FROM import_log WHERE key=%s", ("auto-error:" + f,))
                 c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
                           (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nk} coils, {npc} petty cash entries, {npr} products, {nl} list values added automatically"))
         except Exception as e:
             print("auto import failed", f, e)
+            try:
+                c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET info=EXCLUDED.info, done_at=now()",
+                          ("auto-error:" + f, f"FAILED - will retry on next start: {e}"[:500]))
+            except Exception:
+                pass
 
 
 @app.post("/api/admin/import/{section}")

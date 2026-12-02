@@ -120,7 +120,7 @@ function fpStep(n){$('#lbox').style.display=n?'none':'block';$('#fbox').style.di
  if(n){$('#fem').value=$('#lem').value;$('#fstep2').style.display='none';$('#fem').disabled=false;$('#fbtn').textContent='Send code';$('#fbtn').onclick=fpSend;
  $('#fmsg').textContent="Enter your login email. We'll send a 6-digit code to your registered WhatsApp number."}}
 async function fpSend(){const em=$('#fem').value.trim();if(!em)return toast('Enter your email',1);
- $('#fbtn').disabled=true;try{const r=await post('/api/forgot',{email:em});$('#fmsg').textContent=r.message+' Enter it below with your new password.';
+ $('#fbtn').disabled=true;try{const r=await post('/api/forgot',{email:em});$('#fmsg').textContent=r.message+' Enter the code below with your new password.';
  $('#fem').disabled=true;$('#fstep2').style.display='block';$('#fbtn').textContent='Reset password';$('#fbtn').onclick=fpReset;$('#fcode').focus()}finally{$('#fbtn').disabled=false}}
 async function fpReset(){if($('#fpw').value!==$('#fpw2').value)return toast('Passwords do not match',1);
  await post('/api/reset',{email:$('#fem').value.trim(),code:$('#fcode').value,password:$('#fpw').value});
@@ -262,24 +262,29 @@ function convertForm(id){form('Convert to Sales Order',[{k:'customer_po',l:'Cust
 const O_ST=['Pending Approval','Approved','Rejected','In Production','Ready','Dispatched','Closed'];
 async function order(st=''){const rows=await api('/api/orders?status='+encodeURIComponent(st));window._oSt=st;
  $('#view').innerHTML=`<h2>Sales Orders</h2><div class="bar">${filterBar(O_ST,st,'order')}<span class="sp"></span><span class="mut">Orders are created from an accepted quotation.</span></div>
- ${table([{l:'SO No',k:'so_no'},{l:'Date',k:'so_date'},{l:'Customer',k:'customer'},{l:'Quote',f:r=>esc(r.quote_no||'')+(r.rev?' R'+r.rev:'')},{l:'Delivery',k:'delivery_date'},{l:'Total (Rs)',r:1,f:r=>inr(r.total)},{l:'Advance (Rs)',r:1,f:r=>inr(r.advance)},{l:'Status',f:r=>pill(r.status)}],rows,1)}`;
+ ${table([{l:'SO No',k:'so_no'},{l:'Date',k:'so_date'},{l:'Customer',k:'customer'},{l:'Quote',f:r=>esc(r.quote_no||'')+(r.rev?' R'+r.rev:'')},{l:'Delivery',k:'delivery_date'},{l:'Total (Rs)',r:1,f:r=>inr(r.total)},{l:'Advance (Rs)',r:1,f:r=>inr(r.advance)},{l:'Balance due (Rs)',r:1,f:r=>['Rejected'].includes(r.status)?'':inr(r.balance)},{l:'Status',f:r=>pill(r.status)}],rows,1)}`;
  bindRows(rows,r=>orderView(r.id))}
 async function orderView(id){const o=await api('/api/orders/'+id);
- $('#mbody').innerHTML=`<h3>Sales Order ${esc(o.so_no)} ${pill(o.status)}</h3><div class="mut">${esc(o.customer)} · ${esc(o.so_date)}${o.customer_po?' · PO '+esc(o.customer_po):''}${o.delivery_date?' · delivery '+esc(o.delivery_date):''} · Total Rs ${inr(o.total)} · Advance Rs ${inr(o.advance)}</div>
+ $('#mbody').innerHTML=`<h3>Sales Order ${esc(o.so_no)} ${pill(o.status)}</h3><div class="mut">${esc(o.customer)} · ${esc(o.so_date)}${o.customer_po?' · PO '+esc(o.customer_po):''}${o.delivery_date?' · delivery '+esc(o.delivery_date):''} · Total Rs ${inr(o.total)} · Paid Rs ${inr(o.paid)} · <b>Balance Rs ${inr(o.balance)}</b></div>
  ${o.approval_reason?`<div class="warn"><b>Approval needed:</b> ${esc(o.approval_reason)}${o.approved_by_name?`<br>${esc(o.status)} by ${esc(o.approved_by_name)}${o.approval_note?': '+esc(o.approval_note):''}`:''}</div>`:''}
  <div class="sec"><h4>Items</h4>${table([{l:'Item',f:r=>esc(r.description)+(r.colour?' - '+esc(r.colour):'')},{l:'Length',r:1,f:r=>+r.length_ft?n3(r.length_ft):''},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Qty',r:1,f:r=>n3(r.qty)+' '+esc(r.uom)},{l:'Amount',r:1,f:r=>inr(r.amount)},{l:'Cut pcs',r:1,f:r=>n3(r.cut_pcs)},{l:'Dispatched pcs',r:1,f:r=>n3(r.dispatched_pcs)}],o.items)}</div>
  <div class="sec"><h4>Job cards</h4><div id="ojc" class="mut">Loading...</div></div>${o.cutting.length?`<div class="sec"><h4>Cutting program (old)</h4>${table([{l:'Length (ft)',r:1,f:r=>n3(r.length_ft)},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Coil',k:'coil_no'},{l:'Status',f:r=>pill(r.status)}],o.cutting)}</div>`:''}
  <div class="sec"><h4>Coils &amp; test certificates</h4><div id="otc" class="mut">-</div></div>
+ <div class="sec"><h4>Payments</h4>${table([{l:'Date',k:'pay_date'},{l:'Amount (Rs)',r:1,f:r=>inr(r.amount)},{l:'Mode',k:'mode'},{l:'Reference',k:'reference'},{l:'By',k:'by_name'},{l:'',f:r=>has('admin')&&r.id?`<button class="btn sm ghost" onclick="delPay(${r.id},${o.id})">Delete</button>`:''}],[...(+o.advance?[{pay_date:o.so_date,amount:o.advance,mode:'Advance',reference:'',by_name:''}]:[]),...o.payments])}</div>
  <div class="sec"><h4>Dispatches</h4>${table([{l:'DC No',f:r=>`<a target="_blank" href="/print/dc/${r.id}">${esc(r.dc_no)}</a>`},{l:'Date',k:'dc_date'},{l:'Vehicle',k:'vehicle_no'},{l:'Invoice',k:'invoice_no'},{l:'E-way bill',k:'eway_bill_no'},{l:'Status',f:r=>pill(r.status)}],o.dispatches)}</div>
  <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>
  ${o.status==='Pending Approval'&&has('approver')?`<button class="btn red" onclick="approveO(${o.id},'reject')">Reject</button><button class="btn" onclick="approveO(${o.id},'approve')">Approve</button>`:''}
  ${['Approved','In Production','Ready'].includes(o.status)&&has('production','sales')?`<button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'sheet'})">Create job card</button><button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'purlin'})">Create purlin job card</button>`:''}
- ${['Approved','In Production','Ready'].includes(o.status)&&has('dispatch')?`<button class="btn amb" onclick="dispForm(${o.id})">Create dispatch</button>`:''}
- ${o.status==='Dispatched'&&has('sales')?`<button class="btn ghost" onclick="oStatus(${o.id},'Closed')">Close order</button>`:''}</div>`;openM();window._order=o;
- const [jcs,tcs]=await Promise.all([api('/api/jobcards?days=0&q='+encodeURIComponent(o.so_no)),api(`/api/orders/${o.id}/coils`)]);const mine=jcs.filter(j=>j.order_id===o.id);
+ ${(o.status==='Ready'||(!o.needs_production&&['Approved','In Production'].includes(o.status))||(o.dispatches.length&&['Approved','In Production','Ready'].includes(o.status)))&&has('dispatch')?`<button class="btn amb" onclick="dispForm(${o.id})">Create dispatch</button>`:''}
+ ${!['Pending Approval','Rejected','Closed'].includes(o.status)&&+o.balance>0.5&&has('sales','accounts')?`<button class="btn" onclick="payForm(${o.id},${+o.balance})">Record payment</button>`:''}
+ ${o.status==='Dispatched'&&+o.balance<=0.5&&has('sales')?`<button class="btn ghost" onclick="oStatus(${o.id},'Closed')">Close order</button>`:''}</div>`;openM();window._order=o;
+ const [jcs,tcs]=await Promise.all([api('/api/jobcards?days=0&order_id='+o.id),api(`/api/orders/${o.id}/coils`)]);const mine=jcs.filter(j=>j.order_id===o.id);
  $('#ojc').innerHTML=mine.length?table([{l:'Job card',k:'jc_no'},{l:'Date',k:'jc_date'},{l:'Kind',k:'kind'},{l:'SQM',r:1,f:r=>+r.sqm?n3(r.sqm):''},{l:'KG',r:1,f:r=>+r.kg?n3(r.kg):''},{l:'Status',f:r=>pill(r.status)},{l:'',f:r=>`<a class="btn sm ghost" style="text-decoration:none" target="_blank" onclick="event.stopPropagation()" href="/print/jc/${r.id}">Print</a>`}],mine,1):'No job card yet.';bindRowsIn('#ojc',mine,r=>jcView(r.id));
  $('#otc').innerHTML=tcs.length?tcs.map(k=>`Coil <b>${esc(k.coil_no)}</b> ${esc(k.colour||'')} ${k.thickness?n3(k.thickness)+' mm':''}${k.tc_no?' · TC '+esc(k.tc_no):''} ${k.file_id?`<a target="_blank" href="/api/files/${k.file_id}">Open invoice + TC</a>`:''}`).join('<br>'):'Coils are linked when job card lines are given a coil number.'}
 async function approveO(id,d){const note=prompt(d==='approve'?'Approval note (optional)':'Reason for rejection');if(note===null)return;await post(`/api/orders/${id}/approve`,{decision:d,note});toast('Done');orderView(id);refresh()}
+function payForm(id,bal){form('Record payment',[{k:'pay_date',l:'Date',type:'date',def:today()},{k:'amount',l:'Amount received (Rs) - balance '+inr(bal),type:'number',def:bal,req:1},{k:'mode',l:'Mode',type:'select',opts:['Bank transfer / NEFT','UPI','Cheque','Cash']},{k:'reference',l:'UTR / cheque no / receipt no'},{k:'note',l:'Note',wide:1}],null,
+ async b=>{await post(`/api/orders/${id}/payments`,b);closeM();toast('Payment recorded');orderView(id);refresh()})}
+async function delPay(pid,oid){if(!confirm('Delete this payment?'))return;await api('/api/payments/'+pid,{method:'DELETE'});toast('Deleted');orderView(oid)}
 async function oStatus(id,s){await post(`/api/orders/${id}/status`,{status:s});toast('Updated');orderView(id);refresh()}
 async function autoCut(id){await post(`/api/orders/${id}/cutting`,{auto:true});toast('Cutting lines planned');orderView(id);refresh()}
 function cutForm(id){const o=window._order;form('Add cutting line - '+o.so_no,[{k:'order_item_id',l:'Order item',type:'select',opts:o.items.map(i=>[i.id,i.description+(i.colour?' - '+i.colour:'')])},
@@ -713,7 +718,7 @@ const ymLabel=k=>{const[y,m]=k.split('-');return MON[+m-1]+' '+y};
 async function petty(){const mo=window._pcM||ymNow();const d=await api('/api/pettycash?month='+mo);window._PC=d;
  const k=(l,v,a)=>`<div class="kpi ${a?'a':''}">${l}<b>${v}</b></div>`;const ms=[...new Set([...d.months.map(x=>x.k),ymNow(),mo])].sort().reverse();
  $('#view').innerHTML=`<h2>Petty Cash</h2><div class="bar"><select style="width:auto" onchange="window._pcM=this.value;petty()">${ms.map(m=>`<option value="${m}" ${m===mo?'selected':''}>${ymLabel(m)}</option>`).join('')}</select>
- <span class="sp"></span><button class="btn ghost" onclick="pcForm(null,'r')">+ Cash received</button><button class="btn" onclick="pcForm(null,'e')">+ Expense</button></div>
+ <span class="mut">${d.locked_until?'Locked up to '+esc(d.locked_until):''}</span><span class="sp"></span>${has('admin')?`<button class="btn ghost" onclick="pcLock('${mo}')">Lock / unlock</button>`:''}<button class="btn ghost" onclick="pcForm(null,'r')">+ Cash received</button><button class="btn" onclick="pcForm(null,'e')">+ Expense</button></div>
  <div class="kpis">${k('Opening balance (Rs)',inr(d.opening))}${k('Received (Rs)',inr(d.receipts))}${k('Spent (Rs)',inr(d.expenses))}${k('Closing balance (Rs)',inr(d.closing),1)}</div>
  <div class="charts"><div class="card cbox"><div class="ctitle">Spent by account head</div><div class="csub">Rs, ${ymLabel(mo)}</div>${d.heads.length?hbars(d.heads.map(x=>({k:x.k,v:+x.v})),''):'<p class="mut">No expenses</p>'}</div>
  <div class="card cbox"><div class="ctitle">Spent by month</div><div class="csub">Rs, all months</div>${d.months.length?vbars(d.months.slice(-12).map(x=>({k:ymLabel(x.k).slice(0,3),v:+x.e,x:'Received '+inr(x.r)})),'Rs'):'<p class="mut">No data</p>'}</div></div>
@@ -727,6 +732,8 @@ function pcForm(r,kind){const d=window._PC;const rec=r?+r.receipt>0:kind==='r';
   ...(rec?[]:[{k:'account_head',l:'Account head',type:'select',opts:['',...d.head_list],req:1}]),{k:rec?'receipt':'expense',l:'Amount (Rs)',type:'number',req:1},{k:'remarks',l:'Remarks / bill details',type:'area',wide:1}],
   r,async b=>{if(rec)b.account_head=b.account_head||'CASH RECEIVED';r?await put('/api/pettycash/'+r.id,b):await post('/api/pettycash',b);closeM();toast('Saved');petty()},
   `<datalist id="pcnames">${d.names.map(n=>`<option value="${esc(n)}">`).join('')}</datalist>`);$('#f_given_to').setAttribute('list','pcnames')}
+async function pcLock(mo){const[y,m]=mo.split('-').map(Number);const end=new Date(y,m,0);const iso=end.getFullYear()+'-'+String(end.getMonth()+1).padStart(2,'0')+'-'+String(end.getDate()).padStart(2,'0');
+ const v=prompt('Lock petty cash up to this date (YYYY-MM-DD). Leave empty to unlock everything.',window._PC.locked_until&&window._PC.locked_until>=iso?'':iso);if(v===null)return;await post('/api/pettycash/lock',{until:v.trim()});toast(v.trim()?'Locked up to '+v.trim():'Unlocked');petty()}
 async function pcDel(id){if(!confirm('Delete this entry?'))return;await api('/api/pettycash/'+id,{method:'DELETE'});toast('Deleted');petty()}
 /* ---------- users & settings ---------- */
 const ROLES='admin, sales, approver, production, purchase, dispatch, accounts';
