@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C19"
+BUILD = "C20"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -171,6 +171,11 @@ SAMPLE_PRODUCTS = [  # placeholders - replace with the real rate list
 ]
 
 _ready = False
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+
+def today_ist():
+    return dt.datetime.now(IST).date()
 
 
 def db():
@@ -178,6 +183,7 @@ def db():
         raise HTTPException(500, "DATABASE_URL is not set")
     c = psycopg.connect(DB_URL, row_factory=dict_row, autocommit=True)
     try:
+        c.execute("SET TIME ZONE 'Asia/Kolkata'")   # CURRENT_DATE / now() in India time, not UTC
         yield c
     finally:
         c.close()
@@ -203,7 +209,7 @@ def ensure_schema(c):
 
 
 def fy_code(d=None):
-    d = d or dt.date.today()
+    d = d or today_ist()
     y = d.year if d.month >= 4 else d.year - 1
     return f"{y % 100:02d}-{(y + 1) % 100:02d}"
 
@@ -449,6 +455,11 @@ async def save_customer(request: Request, rid: int = None, u=Depends(user), c=De
     b = await request.json()
     if not rid and not (b.get("name") or "").strip():
         raise HTTPException(400, "Customer name is required")
+    if (b.get("name") or "").strip():
+        b["name"] = " ".join(b["name"].split())
+        dup = c.execute("SELECT id FROM customers WHERE lower(name)=lower(%s) AND id<>%s", (b["name"], rid or 0)).fetchone()
+        if dup:
+            raise HTTPException(400, f"Customer '{b['name']}' already exists - pick it from the list, or add the area/city to the name")
     return upsert(c, "customers", CUST_F, b, rid)
 
 
@@ -547,6 +558,8 @@ def calc_line(it, prod):
     rate = D(it.get("rate")) if it.get("rate") not in (None, "") else D((prod or {}).get("rate"))
     gst = D(it.get("gst_pct")) if it.get("gst_pct") not in (None, "") else D((prod or {}).get("gst_pct", 18))
     qty = qty.quantize(Decimal("0.001"), ROUND_HALF_UP)
+    if pcs <= 0 and qty > 0:   # quantity-only line (screws, electrodes, kg items): give it pcs so it can be dispatched
+        pcs = qty if uom in ("nos", "box") else Decimal(1)
     return {"product_id": it.get("product_id") or None, "description": it.get("description") or (prod or {}).get("name"),
             "colour": it.get("colour"), "length_ft": ft, "length_in": inch, "pcs": pcs, "qty": qty, "uom": uom,
             "rate": rate, "gst_pct": gst, "amount": r2(qty * rate)}
@@ -621,7 +634,7 @@ async def save_quote(request: Request, rid: int = None, u=Depends(user), c=Depen
         else:
             s = settings(c)
             if not head.get("valid_till"):
-                head["valid_till"] = str(dt.date.today() + dt.timedelta(days=int(s.get("quote_validity_days") or 7)))
+                head["valid_till"] = str(today_ist() + dt.timedelta(days=int(s.get("quote_validity_days") or 7)))
             if not head.get("terms"):
                 head["terms"] = s.get("quote_terms")
             head.update(quote_no=next_no(c, "QT"), rev=0, created_by=u["id"])
@@ -663,14 +676,18 @@ async def quote_status(rid: int, request: Request, u=Depends(user), c=Depends(db
 
 
 # ---------------------------------------------------------------- sales orders
-def approval_reasons(c, q, advance):
+def approval_reasons(c, q, advance, exclude_order=None, items=None):
     s = settings(c)
     why = []
+    zero = [i.get("description") or "item" for i in (items or []) if D(i.get("rate")) <= 0]
+    if zero or D(q["total"]) <= 0:
+        why.append("Rate is 0 for: " + (", ".join(zero[:5]) or "the whole order"))
     if D(q["discount_pct"]) > D(s.get("max_discount_pct") or 0):
         why.append(f"Discount {q['discount_pct']}% is above the {s.get('max_discount_pct')}% limit")
     cust = c.execute("SELECT credit_limit FROM customers WHERE id=%s", (q["customer_id"],)).fetchone()
+    # unpaid = every order not Rejected/Closed (Dispatched counts until the order is Closed after payment)
     open_bal = c.execute("SELECT coalesce(sum(total-advance),0) b FROM orders WHERE customer_id=%s AND status NOT IN "
-                         "('Rejected','Closed','Dispatched')", (q["customer_id"],)).fetchone()["b"]
+                         "('Rejected','Closed') AND id<>%s", (q["customer_id"], exclude_order or 0)).fetchone()["b"]
     exposure = D(open_bal) + D(q["total"]) - D(advance)
     limit = D(cust["credit_limit"])
     if exposure > limit:
@@ -686,7 +703,7 @@ async def convert(rid: int, request: Request, u=Depends(user), c=Depends(db)):
         q = quote(rid, u, c)
         if q["status"] not in ("Draft", "Sent"):
             raise HTTPException(400, f"This quote is {q['status']} and cannot be converted")
-        why = approval_reasons(c, q, b.get("advance"))
+        why = approval_reasons(c, q, b.get("advance"), items=q.get("items"))
         st = "Pending Approval" if why else "Approved"
         o = c.execute("INSERT INTO orders(so_no,quote_id,customer_id,delivery_date,customer_po,total,advance,status,"
                       "approval_reason,site_address,notes,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
@@ -744,18 +761,38 @@ async def approve(rid: int, request: Request, u=Depends(user), c=Depends(db)):
 @app.put("/api/orders/{rid}")
 async def update_order(rid: int, request: Request, u=Depends(user), c=Depends(db)):
     need(u, "sales")
-    return upsert(c, "orders", ["delivery_date", "customer_po", "advance", "site_address", "notes"], await request.json(), rid)
+    b = await request.json()
+    with c.transaction():
+        o = c.execute("SELECT o.*, coalesce(q.discount_pct,0) discount_pct FROM orders o LEFT JOIN quotes q ON q.id=o.quote_id"
+                      " WHERE o.id=%s FOR UPDATE OF o", (rid,)).fetchone()
+        if not o:
+            raise HTTPException(404, "Order not found")
+        row = upsert(c, "orders", ["delivery_date", "customer_po", "advance", "site_address", "notes"], b, rid)
+        if "advance" in b and D(b.get("advance")) < D(o["advance"]) and o["status"] not in ("Pending Approval", "Rejected"):
+            # advance reduced after approval -> check again; no way around the approval by editing the advance
+            items = c.execute("SELECT description, rate FROM order_items WHERE order_id=%s", (rid,)).fetchall()
+            why = approval_reasons(c, {**o, "total": o["total"]}, b.get("advance"), exclude_order=rid, items=items)
+            if why:
+                if o["status"] != "Approved":
+                    raise HTTPException(400, "Advance cannot be reduced now (" + "; ".join(why) + "). Ask the approver.")
+                c.execute("UPDATE orders SET status='Pending Approval', approval_reason=%s, approved_by=NULL, approved_at=NULL"
+                          " WHERE id=%s", ("Advance reduced: " + "; ".join(why), rid))
+    return row
 
 
 @app.post("/api/orders/{rid}/status")
 async def order_status(rid: int, request: Request, u=Depends(user), c=Depends(db)):
     need(u, "sales", "production", "dispatch")
     st = (await request.json()).get("status")
-    if st not in ("Approved", "In Production", "Ready", "Dispatched", "Closed"):
-        raise HTTPException(400, "Invalid status")
+    # Dispatched is set only by creating delivery challans; Closed (payment received) only after dispatch
+    allowed = {"In Production": ("Approved",), "Ready": ("Approved", "In Production"), "Closed": ("Dispatched",)}
+    if st not in allowed:
+        raise HTTPException(400, "This status is set automatically (approval / dispatch) - it cannot be changed by hand")
     cur = c.execute("SELECT status FROM orders WHERE id=%s", (rid,)).fetchone()
-    if not cur or cur["status"] in ("Pending Approval", "Rejected"):
-        raise HTTPException(400, "Order must be approved first")
+    if not cur:
+        raise HTTPException(404, "Order not found")
+    if cur["status"] not in allowed[st]:
+        raise HTTPException(400, f"Order is {cur['status']} - cannot move to {st}")
     c.execute("UPDATE orders SET status=%s WHERE id=%s", (st, rid))
     return {"ok": True}
 
@@ -1200,7 +1237,6 @@ def parse_dev_ts(v):
     return now if ts > now + dt.timedelta(minutes=5) or ts < now - dt.timedelta(days=2) else ts
 
 
-IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 
 @app.api_route("/api/gps", methods=["GET", "POST"])
@@ -1505,7 +1541,7 @@ PC_F = ["entry_date", "given_to", "account_head", "receipt", "expense", "remarks
 def petty(month: str = "", u=Depends(user), c=Depends(db)):
     need(u, "accounts")
     if not month:
-        month = dt.date.today().strftime("%Y-%m")
+        month = today_ist().strftime("%Y-%m")
     y, m = map(int, month.split("-"))
     d1 = dt.date(y, m, 1)
     d2 = dt.date(y + (m == 12), m % 12 + 1, 1)
@@ -1883,7 +1919,7 @@ def order_coils(rid: int, u=Depends(user), c=Depends(db)):
 
 @app.get("/api/production/analysis")
 def production_analysis(year: int = 0, u=Depends(user), c=Depends(db)):
-    y = year or dt.date.today().year
+    y = year or today_ist().year
     rng = (dt.date(y, 1, 1), dt.date(y, 12, 31))
     base = " FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id WHERE j.jc_date BETWEEN %s AND %s "
     q = lambda sql, *a: c.execute(sql, (*rng, *a)).fetchall()
