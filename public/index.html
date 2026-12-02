@@ -690,15 +690,16 @@ async function importer(){const s=await api('/api/admin/import-status');
  <div class="sec"></div>`;
  $('#view .sec').innerHTML='<h4>Current counts</h4>'+table([{l:'Table',k:'k'},{l:'Rows',r:1,f:r=>(+r.v).toLocaleString('en-IN')}],Object.entries(s.counts).map(([k,v])=>({k,v})))+
   (s.log.length?'<h4 style="margin-top:14px">Import log</h4>'+table([{l:'Step',k:'key'},{l:'Result',k:'info'},{l:'When',f:r=>new Date(r.done_at).toLocaleString('en-IN')}],s.log):'')}
-async function runImport(){const f=$('#impf').files[0];if(!f)return toast('Choose crayon_import.json',1);const log=m=>{$('#implog').textContent+=m+'\n'};$('#implog').textContent='';
+async function runImport(){const f=$('#impf').files[0];if(!f)return toast('Choose the import .json file',1);const log=m=>{$('#implog').textContent+=m+'\n'};$('#implog').textContent='';
  let d;try{d=JSON.parse(await f.text())}catch(e){return toast('Not a valid import file',1)}
  const send=async(sec,items,tag)=>post('/api/admin/import/'+sec,{items,tag});
  try{log('Masters...');await send('lists',d.lists,'lists');await send('sections',d.sections,'purlin sections');
-  log('Customers ('+d.customers.length+')...');let r=await send('customers',d.customers,'customers (retailers)');log('  new: '+r.new);
-  let n=0;for(let i=0;i<d.leads.length;i+=200){r=await send('leads',d.leads.slice(i,i+200),'leads');n+=r.new;log('  leads '+Math.min(i+200,d.leads.length)+'/'+d.leads.length)}log('Leads new: '+n);
+  ['customers','leads','cards','coils','purlin_jobs','docs'].forEach(k=>d[k]=d[k]||[]);d.lists=d.lists||{};d.sections=d.sections||[];
+  let r,n=0;if(d.customers.length){log('Customers ('+d.customers.length+')...');r=await send('customers',d.customers,'customers (retailers)');log('  new: '+r.new)}
+  for(let i=0;i<d.leads.length;i+=200){r=await send('leads',d.leads.slice(i,i+200),'leads');n+=r.new;log('  leads '+Math.min(i+200,d.leads.length)+'/'+d.leads.length)}log('Leads new: '+n);
   n=0;for(let i=0;i<d.cards.length;i+=150){r=await send('cards',d.cards.slice(i,i+150),'job cards history');n+=r.new;if(i%1500===0||i+150>=d.cards.length)log('  job cards '+Math.min(i+150,d.cards.length)+'/'+d.cards.length)}log('Job cards new: '+n);
-  log('Coils ('+d.coils.length+')...');r=await send('coils',d.coils,'JSW coils');log('  new: '+r.new);const ids=r.ids;
-  log('Purlin job cards...');const pj=await send('purlin_jobs',d.purlin_jobs,'purlin jobs');
+  let ids={},pj={ids:[]};if(d.coils.length){log('Coils ('+d.coils.length+')...');r=await send('coils',d.coils,'JSW coils');log('  new: '+r.new);ids=r.ids}
+  if(d.purlin_jobs.length){log('Purlin job cards...');pj=await send('purlin_jobs',d.purlin_jobs,'purlin jobs')}
   const own={};d.coils.forEach(c=>{(own[c.doc]=own[c.doc]||[]).push(['coil',ids[c.coil_no]])});d.purlin_jobs.forEach((p,i)=>{(own[p.doc]=own[p.doc]||[]).push(['job_card',pj.ids[i]])});
   for(const doc of d.docs){if(!own[doc.key])continue;await send('docs',[{name:doc.name,b64:doc.b64,owners:own[doc.key]}],'documents');log('  attached '+doc.name)}
   LISTS=await api('/api/lists');CUST=await api('/api/customers');log('Done.');toast('Import finished');setTimeout(importer,1500)}catch(e){log('Stopped: '+e.message+' - fix and run again (already imported rows are skipped).')}}

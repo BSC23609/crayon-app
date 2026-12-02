@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C14"
+BUILD = "C15"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -1895,15 +1895,29 @@ async def import_section(section: str, request: Request, u=Depends(user), c=Depe
                 n_new += 1
         elif section == "cards":
             names = {r["k"]: r["id"] for r in c.execute("SELECT upper(name) k, id FROM customers")}
-            exist = {r["jc_no"] for r in c.execute("SELECT jc_no FROM job_cards WHERE jc_no = ANY(%s)", ([x["no"] for x in items],))}
+            nos = [x["no"] for x in items]
+            exist = {r["jc_no"]: r for r in c.execute("SELECT jc_no, source, jc_date::text d, coalesce(customer_name,'') cn FROM job_cards"
+                                                       " WHERE jc_no = ANY(%s) OR jc_no LIKE ANY(%s)", (nos, [n + "-X%" for n in nos]))}
             lines = []
             for x in items:
-                if x["no"] in exist:
+                # same number already imported for the same day/customer -> skip (re-run safe);
+                # number taken by a card made in the app -> keep the Excel card as "<no>-X", "-X2"...
+                no, k, skip = x["no"], 1, False
+                while no in exist:
+                    e = exist[no]
+                    if e["source"] == "import" and e["d"] == x["date"] and e["cn"] == (x.get("customer") or ""):
+                        skip = True
+                        break
+                    no = x["no"] + "-X" + (str(k) if k > 1 else "")
+                    k += 1
+                if skip:
                     continue
-                jid = c.execute("INSERT INTO job_cards(jc_no,jc_date,jc_time,customer_id,customer_name,dsr_name,status,source,kind) "
-                                "VALUES(%s,%s,%s,%s,%s,%s,'Done','import','sheet') RETURNING id",
-                                (x["no"], x["date"], x.get("time") or None, names.get((x.get("customer") or "").upper()),
-                                 x.get("customer") or None, x.get("dsr") or None)).fetchone()["id"]
+                jid = c.execute("INSERT INTO job_cards(jc_no,jc_date,jc_time,customer_id,customer_name,dsr_name,prepared_by,checked_by,operator,"
+                                "status,source,kind) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'Done','import','sheet') RETURNING id",
+                                (no, x["date"], x.get("time") or None, names.get((x.get("customer") or "").upper()),
+                                 x.get("customer") or None, x.get("dsr") or None, x.get("prepared") or None,
+                                 x.get("checked") or None, x.get("operator") or None)).fetchone()["id"]
+                exist[no] = {"source": "import", "d": x["date"], "cn": x.get("customer") or ""}
                 for i, l in enumerate(x["lines"]):
                     lines.append((jid, *l, i))
                 n_new += 1
