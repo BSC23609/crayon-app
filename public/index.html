@@ -81,15 +81,16 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 
 <div id="app">
 <nav class="side"><div class="logo"><img src="/logo.png" alt="Crayon"></div>
-<div class="mod open" id="m_crm"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Sales</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="sdash">Sales Dashboard</a><a data-v="leads">Leads</a><a data-v="visits">Visits</a><a data-v="travel">Travel / Distance</a></div></div>
-<div class="mod open" id="m_sales"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Sales &amp; Dispatch</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="dash">Dashboard</a><a data-v="enq">Enquiries</a><a data-v="quote">Quotations</a><a data-v="order">Sales Orders</a>
-<a data-v="disp">Dispatch</a><a data-v="cust">Customers</a><a data-v="prod">Products &amp; Rates</a></div></div>
-<div class="mod open" id="m_prodn"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Production</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="jobs">Job Cards</a><a data-v="coils">Coil Stock</a><a data-v="panal">Production Analysis</a></div></div>
-<div class="mod acc" id="m_acc"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Accounts</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="petty">Petty Cash</a></div></div>
+<div class="mod open" id="m_crm"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>CRM</span><i>&#9662;</i></div>
+<div class="mitems"><a data-v="sdash">CRM Dashboard</a><a data-v="leads">Leads</a><a data-v="fups">Follow-ups</a><a data-v="visits">Visits</a><a data-v="travel">Travel / KM</a></div></div>
+<div class="mod open" id="m_sales"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Sales &rarr; Dispatch</span><i>&#9662;</i></div>
+<div class="mitems"><a data-v="dash">Dashboard</a><a data-v="enq">Enquiries</a><a data-v="quote">Quotations</a><a data-v="order">Sales Orders (Tally)</a>
+<a data-v="jobs">Production Program</a><a data-v="dprog">Dispatch Program</a><a data-v="disp">Dispatches</a><a data-v="panal">Production Analysis</a>
+<a data-v="cust">Customers</a><a data-v="prod">Products &amp; Rates</a></div></div>
+<div class="mod open pur" id="m_pur"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Purchase</span><i>&#9662;</i></div>
+<div class="mitems"><a data-v="coils">Coil Stock</a></div></div>
+<div class="mod open" id="m_req"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Requests</span><i>&#9662;</i></div>
+<div class="mitems"><a data-v="petty" class="acc">Petty Cash</a></div></div>
 <div class="mod adm" id="m_admin"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Admin</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="users">Users</a><a data-v="masters">Masters</a><a data-v="importer">Import Data</a><a data-v="set">Settings</a></div></div>
 <div class="foot"><span id="who"></span><br><a style="padding:4px 0" onclick="chgPw()">Change password</a><a style="padding:4px 0" onclick="logout()">Log out</a><span id="build"></span></div></nav>
@@ -128,14 +129,14 @@ async function fpReset(){if($('#fpw').value!==$('#fpw2').value)return toast('Pas
 async function logout(){await post('/api/logout');showLogin()}
 async function boot(){try{ME=await api('/api/me')}catch(e){return showLogin()}
  $('#login').style.display='none';$('#app').style.display='block';$('#who').textContent=ME.name+' ('+ME.roles.join(', ')+')';$('#build').textContent=' · build '+ME.build;
- document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');document.querySelectorAll('.acc').forEach(a=>a.style.display=has('accounts')?'block':'none');
+ document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');document.querySelectorAll('.acc').forEach(a=>a.style.display=has('accounts')?'block':'none');document.querySelectorAll('.pur').forEach(a=>a.style.display=has('purchase','accounts','production')?'block':'none');
  await loadMasters();route();trkInit()}
 let LISTS={};async function loadMasters(){[CUST,PROD,SET,LISTS]=await Promise.all([api('/api/customers'),api('/api/products'),api('/api/settings'),api('/api/lists')]);USERS=await api('/api/users')}
 document.querySelectorAll('.side a[data-v]').forEach(a=>a.onclick=()=>{location.hash=a.dataset.v});
 window.onhashchange=route;
 function route(){const v=(location.hash.slice(1)||'dash').split('/')[0];document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.v===v));
  const on=document.querySelector('.side a.on');if(on)on.closest('.mod').classList.add('open');
- ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty}[v]||dash)()}
+ ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups}[v]||dash)()}
 
 /* ---------- generic form modal ---------- */
 function field(f,val){const v=val??f.def??'';
@@ -261,23 +262,28 @@ function convertForm(id){form('Convert to Sales Order',[{k:'customer_po',l:'Cust
 /* ---------- sales orders ---------- */
 const O_ST=['Pending Approval','Approved','Rejected','In Production','Ready','Dispatched','Closed'];
 async function order(st=''){const rows=await api('/api/orders?status='+encodeURIComponent(st));window._oSt=st;
- $('#view').innerHTML=`<h2>Sales Orders</h2><div class="bar">${filterBar(O_ST,st,'order')}<span class="sp"></span><span class="mut">Orders are created from an accepted quotation.</span></div>
- ${table([{l:'SO No',k:'so_no'},{l:'Date',k:'so_date'},{l:'Customer',k:'customer'},{l:'Quote',f:r=>esc(r.quote_no||'')+(r.rev?' R'+r.rev:'')},{l:'Delivery',k:'delivery_date'},{l:'Total (Rs)',r:1,f:r=>inr(r.total)},{l:'Advance (Rs)',r:1,f:r=>inr(r.advance)},{l:'Balance due (Rs)',r:1,f:r=>['Rejected'].includes(r.status)?'':inr(r.balance)},{l:'Status',f:r=>pill(r.status)}],rows,1)}`;
+ $('#view').innerHTML=`<h2>Sales Orders</h2><div class="bar">${filterBar(O_ST,st,'order')}<span class="sp"></span>${has('sales','production','dispatch')?`<label class="btn">Upload Tally SO (PDF)<input type="file" accept="application/pdf" multiple hidden onchange="tallyUp(this.files)"></label>`:''}</div>
+ ${table([{l:'SO No',k:'so_no'},{l:'Date',k:'so_date'},{l:'Customer',k:'customer'},{l:'Type',f:r=>esc(r.source==='tally'?(r.doc_type||'Tally'):'App')},{l:'Quote',f:r=>esc(r.quote_no||'')+(r.rev?' R'+r.rev:'')},{l:'Delivery',k:'delivery_date'},{l:'Total (Rs)',r:1,f:r=>inr(r.total)},{l:'Status',f:r=>pill(r.status)}],rows,1)}`;
  bindRows(rows,r=>orderView(r.id))}
-async function orderView(id){const o=await api('/api/orders/'+id);
- $('#mbody').innerHTML=`<h3>Sales Order ${esc(o.so_no)} ${pill(o.status)}</h3><div class="mut">${esc(o.customer)} · ${esc(o.so_date)}${o.customer_po?' · PO '+esc(o.customer_po):''}${o.delivery_date?' · delivery '+esc(o.delivery_date):''} · Total Rs ${inr(o.total)} · Paid Rs ${inr(o.paid)} · <b>Balance Rs ${inr(o.balance)}</b></div>
- ${o.approval_reason?`<div class="warn"><b>Approval needed:</b> ${esc(o.approval_reason)}${o.approved_by_name?`<br>${esc(o.status)} by ${esc(o.approved_by_name)}${o.approval_note?': '+esc(o.approval_note):''}`:''}</div>`:''}
- <div class="sec"><h4>Items</h4>${table([{l:'Item',f:r=>esc(r.description)+(r.colour?' - '+esc(r.colour):'')},{l:'Length',r:1,f:r=>+r.length_ft?n3(r.length_ft):''},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Qty',r:1,f:r=>n3(r.qty)+' '+esc(r.uom)},{l:'Amount',r:1,f:r=>inr(r.amount)},{l:'Cut pcs',r:1,f:r=>n3(r.cut_pcs)},{l:'Dispatched pcs',r:1,f:r=>n3(r.dispatched_pcs)}],o.items)}</div>
- <div class="sec"><h4>Job cards</h4><div id="ojc" class="mut">Loading...</div></div>${o.cutting.length?`<div class="sec"><h4>Cutting program (old)</h4>${table([{l:'Length (ft)',r:1,f:r=>n3(r.length_ft)},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Coil',k:'coil_no'},{l:'Status',f:r=>pill(r.status)}],o.cutting)}</div>`:''}
+async function orderView(id){const o=await api('/api/orders/'+id);const T=o.source==='tally';
+ const qn=(v,r)=>n3(v)+' '+esc(r.uom||'');const cuts=r=>{const c=r.cuts||[];return c.length?'<div class="mut" style="font-size:11px">'+c.map(x=>x.text||((x.width?x.width+' x ':'')+n3(x.length_m)+' m = '+n3(x.nos)+' nos')).join(' · ')+'</div>':''};
+ $('#mbody').innerHTML=`<h3>${T?esc(o.doc_type||'Sales Order'):'Sales Order'} ${esc(o.so_no)} ${pill(o.status)}</h3><div class="mut">${esc(o.customer)}${o.gstin?' · GSTIN '+esc(o.gstin):''} · ${esc(o.so_date)}${o.customer_po?' · PO '+esc(o.customer_po):''} · Total Rs ${inr(o.total)}${T?'':` · Paid Rs ${inr(o.paid)} · <b>Balance Rs ${inr(o.balance)}</b>`}${T&&o.file_id?` · <a target="_blank" href="/api/files/${o.file_id}">Tally PDF</a>`:''}</div>
+ ${!T&&o.approval_reason?`<div class="warn"><b>Approval needed:</b> ${esc(o.approval_reason)}${o.approved_by_name?`<br>${esc(o.status)} by ${esc(o.approved_by_name)}${o.approval_note?': '+esc(o.approval_note):''}`:''}</div>`:''}
+ ${o.items.some(i=>i.flags.length)?`<div class="warn">${o.items.filter(i=>i.flags.length).map(i=>'<b>'+esc(i.description)+':</b> '+i.flags.map(esc).join('; ')).join('<br>')}</div>`:''}
+ <div class="sec"><h4>SO vs production vs dispatch <span class="mut">(tolerance ±${o.tolerance_pct}%)</span></h4>${table([{l:'Item',f:r=>esc(r.description)+([r.thickness?n3(r.thickness)+' mm':'',r.colour,r.item_type].filter(Boolean).length?' <span class="mut">'+esc([r.thickness?n3(r.thickness)+' mm':'',r.colour,r.item_type].filter(Boolean).join(' · '))+'</span>':'')+cuts(r)},
+  {l:'Pcs',r:1,f:r=>+r.pcs?n3(r.pcs):''},{l:'SO qty',r:1,f:r=>qn(r.qty,r)},{l:'Rate',r:1,f:r=>inr(r.rate)},{l:'Produced',r:1,f:r=>r.prod_item?qn(r.produced_qty,r):'<span class="mut">no production</span>'},
+  {l:'Dispatched',r:1,f:r=>qn(r.dispatched_qty,r)},{l:'Can dispatch now',r:1,f:r=>r.fully_dispatched?'<span class="pill green">Done</span>':qn(r.can_dispatch,r)}],o.items)}</div>
+ ${T&&(o.charges||[]).length?`<div class="mut" style="font-size:12px">${o.charges.map(c=>esc(c.name)+' Rs '+inr(c.amount)).join(' · ')}</div>`:''}
+ <div class="sec"><h4>Production program (job cards)</h4><div id="ojc" class="mut">Loading...</div></div>${o.cutting.length?`<div class="sec"><h4>Cutting program (old)</h4>${table([{l:'Length (ft)',r:1,f:r=>n3(r.length_ft)},{l:'Pcs',r:1,f:r=>n3(r.pcs)},{l:'Coil',k:'coil_no'},{l:'Status',f:r=>pill(r.status)}],o.cutting)}</div>`:''}
  <div class="sec"><h4>Coils &amp; test certificates</h4><div id="otc" class="mut">-</div></div>
- <div class="sec"><h4>Payments</h4>${table([{l:'Date',k:'pay_date'},{l:'Amount (Rs)',r:1,f:r=>inr(r.amount)},{l:'Mode',k:'mode'},{l:'Reference',k:'reference'},{l:'By',k:'by_name'},{l:'',f:r=>has('admin')&&r.id?`<button class="btn sm ghost" onclick="delPay(${r.id},${o.id})">Delete</button>`:''}],[...(+o.advance?[{pay_date:o.so_date,amount:o.advance,mode:'Advance',reference:'',by_name:''}]:[]),...o.payments])}</div>
- <div class="sec"><h4>Dispatches</h4>${table([{l:'DC No',f:r=>`<a target="_blank" href="/print/dc/${r.id}">${esc(r.dc_no)}</a>`},{l:'Date',k:'dc_date'},{l:'Vehicle',k:'vehicle_no'},{l:'Invoice',k:'invoice_no'},{l:'E-way bill',k:'eway_bill_no'},{l:'Status',f:r=>pill(r.status)}],o.dispatches)}</div>
+ ${T?'':`<div class="sec"><h4>Payments</h4>${table([{l:'Date',k:'pay_date'},{l:'Amount (Rs)',r:1,f:r=>inr(r.amount)},{l:'Mode',k:'mode'},{l:'Reference',k:'reference'},{l:'By',k:'by_name'},{l:'',f:r=>has('admin')&&r.id?`<button class="btn sm ghost" onclick="delPay(${r.id},${o.id})">Delete</button>`:''}],[...(+o.advance?[{pay_date:o.so_date,amount:o.advance,mode:'Advance',reference:'',by_name:''}]:[]),...o.payments])}</div>`}
+ <div class="sec"><h4>Dispatches</h4>${table([{l:'DC No',f:r=>`<a target="_blank" href="/print/dc/${r.id}">${esc(r.dc_no)}</a>`},{l:'Date',k:'dc_date'},{l:'Vehicle',k:'vehicle_no'},{l:'Tally invoice',k:'invoice_no'},{l:'E-way bill',k:'eway_bill_no'},{l:'Status',f:r=>pill(r.status)}],o.dispatches)}</div>
  <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>
- ${o.status==='Pending Approval'&&has('approver')?`<button class="btn red" onclick="approveO(${o.id},'reject')">Reject</button><button class="btn" onclick="approveO(${o.id},'approve')">Approve</button>`:''}
- ${['Approved','In Production','Ready'].includes(o.status)&&has('production','sales')?`<button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'sheet'})">Create job card</button><button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'purlin'})">Create purlin job card</button>`:''}
- ${(o.status==='Ready'||(!o.needs_production&&['Approved','In Production'].includes(o.status))||(o.dispatches.length&&['Approved','In Production','Ready'].includes(o.status)))&&has('dispatch')?`<button class="btn amb" onclick="dispForm(${o.id})">Create dispatch</button>`:''}
- ${!['Pending Approval','Rejected','Closed'].includes(o.status)&&+o.balance>0.5&&has('sales','accounts')?`<button class="btn" onclick="payForm(${o.id},${+o.balance})">Record payment</button>`:''}
- ${o.status==='Dispatched'&&+o.balance<=0.5&&has('sales')?`<button class="btn ghost" onclick="oStatus(${o.id},'Closed')">Close order</button>`:''}</div>`;openM();window._order=o;
+ ${!T&&o.status==='Pending Approval'&&has('approver')?`<button class="btn red" onclick="approveO(${o.id},'reject')">Reject</button><button class="btn" onclick="approveO(${o.id},'approve')">Approve</button>`:''}
+ ${['Approved','In Production','Ready'].includes(o.status)&&o.needs_production&&has('production','sales')?`<button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'sheet'})">Create job card</button><button class="btn ghost" onclick="newJC({order_id:${o.id},kind:'purlin'})">Create purlin job card</button>`:''}
+ ${['Approved','In Production','Ready'].includes(o.status)&&o.items.some(i=>+i.can_dispatch>0&&!i.fully_dispatched)&&has('dispatch')?`<button class="btn amb" onclick="dispForm(${o.id})">Create dispatch</button>`:''}
+ ${!T&&!['Pending Approval','Rejected','Closed'].includes(o.status)&&+o.balance>0.5&&has('sales','accounts')?`<button class="btn" onclick="payForm(${o.id},${+o.balance})">Record payment</button>`:''}
+ ${o.status==='Dispatched'&&(T||+o.balance<=0.5)&&has('sales')?`<button class="btn ghost" onclick="oStatus(${o.id},'Closed')">Close order</button>`:''}</div>`;openM();window._order=o;
  const [jcs,tcs]=await Promise.all([api('/api/jobcards?days=0&order_id='+o.id),api(`/api/orders/${o.id}/coils`)]);const mine=jcs.filter(j=>j.order_id===o.id);
  $('#ojc').innerHTML=mine.length?table([{l:'Job card',k:'jc_no'},{l:'Date',k:'jc_date'},{l:'Kind',k:'kind'},{l:'SQM',r:1,f:r=>+r.sqm?n3(r.sqm):''},{l:'KG',r:1,f:r=>+r.kg?n3(r.kg):''},{l:'Status',f:r=>pill(r.status)},{l:'',f:r=>`<a class="btn sm ghost" style="text-decoration:none" target="_blank" onclick="event.stopPropagation()" href="/print/jc/${r.id}">Print</a>`}],mine,1):'No job card yet.';bindRowsIn('#ojc',mine,r=>jcView(r.id));
  $('#otc').innerHTML=tcs.length?tcs.map(k=>`Coil <b>${esc(k.coil_no)}</b> ${esc(k.colour||'')} ${k.thickness?n3(k.thickness)+' mm':''}${k.tc_no?' · TC '+esc(k.tc_no):''} ${k.file_id?`<a target="_blank" href="/api/files/${k.file_id}">Open invoice + TC</a>`:''}`).join('<br>'):'Coils are linked when job card lines are given a coil number.'}
@@ -310,13 +316,27 @@ async function disp(st=''){const rows=await api('/api/dispatches?status='+encode
 const DF=[{k:'dc_date',l:'DC date',type:'date'},{k:'vehicle_no',l:'Vehicle no'},{k:'transporter',l:'Transporter'},{k:'driver_name',l:'Driver name'},{k:'driver_mobile',l:'Driver mobile'},
  {k:'invoice_no',l:'Tally invoice no'},{k:'eway_bill_no',l:'E-way bill no'},{k:'status',l:'Status',type:'select',opts:D_ST},{k:'delivered_on',l:'Delivered on',type:'date'},{k:'pod_note',l:'POD / delivery note',wide:1},{k:'remarks',l:'Remarks',wide:1}];
 function dispEdit(r){form('Dispatch '+r.dc_no,DF,r,async b=>{await put('/api/dispatches/'+r.id,b);closeM();toast('Updated');disp(window._dSt||'')})}
-function dispForm(id){const o=window._order;const left=o.items.filter(i=>+i.pcs-+i.dispatched_pcs>0);
- const extra=`<div class="sec"><h4>Items to load (pcs)</h4>${table([{l:'Item',f:r=>esc(r.description)+(r.colour?' - '+esc(r.colour):'')+(+r.length_ft?' · '+n3(r.length_ft)+' ft':'')},{l:'Balance pcs',r:1,f:r=>n3(r.pcs-r.dispatched_pcs)},{l:'Load pcs',f:r=>`<input type="number" class="dpcs" data-id="${r.id}" value="${n3(r.pcs-r.dispatched_pcs)}">`}],left)}</div>`;
+function dispForm(id){const o=window._order;const left=o.items.filter(i=>+i.can_dispatch>0&&!i.fully_dispatched);
+ const def=r=>Math.max(0,Math.min(+r.can_dispatch,(r.prod_item?+r.produced_qty:+r.qty)-+r.dispatched_qty));
+ const extra=`<div class="sec"><h4>Items to load <span class="mut">(SO qty ±${o.tolerance_pct}%)</span></h4>${table([{l:'Item',f:r=>esc(r.description)+(r.colour?' - '+esc(r.colour):'')},{l:'SO qty',r:1,f:r=>n3(r.qty)+' '+esc(r.uom||'')},{l:'Produced',r:1,f:r=>r.prod_item?n3(r.produced_qty):'-'},{l:'Sent',r:1,f:r=>n3(r.dispatched_qty)},{l:'Max now',r:1,f:r=>n3(r.can_dispatch)},
+  {l:'Load qty',f:r=>`<input type="number" step="any" class="dqty" data-id="${r.id}" value="${n3(def(r)).replace(/,/g,'')}" style="width:90px">`},{l:'Pcs',f:r=>`<input type="number" class="dpcs" data-id="${r.id}" placeholder="auto" style="width:70px">`}],left)}</div>`;
  form('Create dispatch - '+o.so_no,DF.filter(f=>!['status','delivered_on','pod_note'].includes(f.k)),{dc_date:today()},async b=>{
-  b.items=[...document.querySelectorAll('.dpcs')].map(x=>({order_item_id:x.dataset.id,pcs:x.value})).filter(x=>+x.pcs>0);
-  const d=await post(`/api/orders/${id}/dispatch`,b);toast('Dispatch '+d.dc_no+' created');window.open('/print/dc/'+d.id,'_blank');orderView(id);refresh()},extra)}
-
-
+  const pc={};document.querySelectorAll('.dpcs').forEach(x=>pc[x.dataset.id]=x.value);
+  b.items=[...document.querySelectorAll('.dqty')].map(x=>({order_item_id:x.dataset.id,qty:x.value,pcs:pc[x.dataset.id]||null})).filter(x=>+x.qty>0);
+  if(!b.items.length)return toast('Enter the quantity to load',1);
+  const d=await post(`/api/orders/${id}/dispatch`,b);toast('Dispatch '+d.dc_no+' saved');orderView(id);refresh()},extra)}
+async function tallyUp(files){const res=[];for(const f of files){try{const r=await fetch('/api/orders/tally-upload?name='+encodeURIComponent(f.name),{method:'POST',body:f,headers:{'content-type':'application/pdf'},credentials:'same-origin'});const j=await r.json();
+  res.push(r.ok?{f:f.name,ok:1,...j}:{f:f.name,ok:0,err:j.detail||r.statusText})}catch(e){res.push({f:f.name,ok:0,err:String(e)})}}
+ $('#mbody').innerHTML=`<h3>Tally sales orders uploaded</h3>${table([{l:'File',k:'f'},{l:'SO',f:r=>esc(r.so_no||'')},{l:'Customer',f:r=>esc(r.customer||'')+(r.new_customer?' <span class="pill amber">new</span>':'')},{l:'Items',r:1,f:r=>r.items??''},{l:'Total (Rs)',r:1,f:r=>r.total?inr(r.total):''},
+  {l:'Result',f:r=>r.ok?(r.replaced?'Updated':'Added')+(r.warnings&&r.warnings.length?'<br><span class="mut">'+r.warnings.map(esc).join('<br>')+'</span>':''):'<span style="color:#b42318">'+esc(r.err)+'</span>'}],res)}<div class="mfoot"><button class="btn" onclick="closeM();refresh()">OK</button></div>`;openM()}
+async function dprog(){const rows=await api('/api/dispatch-program');
+ $('#view').innerHTML=`<h2>Dispatch Program</h2><p class="mut">Open sales orders: SO qty vs produced (Done job cards) vs dispatched. Tolerance ±2%.</p>
+ ${table([{l:'SO No',k:'so_no'},{l:'Date',k:'so_date'},{l:'Customer',k:'customer'},{l:'Status',f:r=>pill(r.status)},{l:'Items',r:1,k:'items'},{l:'Produced',r:1,f:r=>r.prod_items?Math.round(r.produced_pct)+'%':'-'},{l:'Dispatched',r:1,f:r=>Math.round(r.dispatched_pct)+'%'},{l:'Ready to load',r:1,f:r=>r.ready_items?r.ready_items+' item(s)':''},{l:'Checks',f:r=>r.flags.length?'<span class="pill amber">'+r.flags.length+' alert</span>':''}],rows,1)}`;
+ bindRows(rows,r=>orderView(r.id))}
+async function fups(){const d=await api('/api/followups');const t=today();
+ const st=r=>r.due<t?'<span class="pill red">Overdue</span>':r.due===t?'<span class="pill amber">Today</span>':'<span class="pill">Upcoming</span>';
+ $('#view').innerHTML=`<h2>Follow-ups</h2><p class="mut">Leads and enquiries with a follow-up date up to 7 days ahead.</p>${table([{l:'Due',f:r=>esc(r.due)+' '+st(r)},{l:'Type',k:'kind'},{l:'No',k:'no'},{l:'Company',k:'company'},{l:'Contact',f:r=>esc(r.contact||'')+(r.mobile?' · '+esc(r.mobile):'')},{l:'Next action',k:'action'},{l:'Owner',k:'owner'},{l:'Status',f:r=>pill(r.status)}],d,1)}`;
+ bindRows(d,async r=>{if(r.kind==='Lead'){const a=await api('/api/leads');leadView(a.find(x=>x.id===r.id))}else{location.hash='enq'}})}
 /* ---------- SALES: dashboard, leads, visits ---------- */
 const L_ST=['New','Contacted','Visit Planned','Qualified','Converted','Lost'],PRIO=['Hot','Warm','Cold'];
 const PROG=['RETAILER KIT','RETAILER BOARD','WALL PAINTING','RETAILER CERTIFICATE','CALENDARS','BIRTHDAY ANNIVERSARY GIFT','WALL CLOCK','ECP FRAMES','COFFEE MUGS','JSW TSHIRT','JSW KEY CHAINS','CPC 1'];

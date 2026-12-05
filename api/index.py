@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C22"
+BUILD = "C23"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -151,6 +151,23 @@ CREATE TABLE IF NOT EXISTS order_payments (id SERIAL PRIMARY KEY, order_id INT R
   pay_date DATE NOT NULL DEFAULT CURRENT_DATE, amount NUMERIC(14,2) NOT NULL, mode TEXT, reference TEXT, note TEXT,
   created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS order_payments_order ON order_payments(order_id);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'app';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS doc_type TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS gstin TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS subtotal NUMERIC(14,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tax NUMERIC(14,2);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS charges JSONB;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS terms TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS file_id INT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS consignee TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS brand TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS thickness NUMERIC(6,3);
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS item_type TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS hsn TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS cuts JSONB;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS notes TEXT;
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS length_m NUMERIC(10,4);
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS needs_prod BOOLEAN DEFAULT FALSE;
 """
 
 DEFAULT_SETTINGS = {
@@ -710,7 +727,8 @@ def approval_reasons(c, q, advance, exclude_order=None, items=None):
     cust = c.execute("SELECT credit_limit FROM customers WHERE id=%s", (q["customer_id"],)).fetchone()
     # unpaid = every order not Rejected/Closed (Dispatched counts until the order is Closed after payment)
     open_bal = c.execute("SELECT coalesce(sum(o.total-o.advance-coalesce((SELECT sum(p.amount) FROM order_payments p WHERE p.order_id=o.id),0)),0) b"
-                         " FROM orders o WHERE o.customer_id=%s AND o.status NOT IN ('Rejected','Closed') AND o.id<>%s",
+                         " FROM orders o WHERE o.customer_id=%s AND o.status NOT IN ('Rejected','Closed') AND o.id<>%s"
+                         " AND coalesce(o.source,'app')<>'tally'",
                          (q["customer_id"], exclude_order or 0)).fetchone()["b"]
     exposure = D(open_bal) + D(q["total"]) - D(advance)
     limit = D(cust["credit_limit"])
@@ -772,22 +790,126 @@ def order(rid: int, u=Depends(user), c=Depends(db)):
         raise HTTPException(404, "Order not found")
     o["items"] = c.execute(
         "SELECT oi.*, coalesce((SELECT sum(done_pcs) FROM cutting WHERE order_item_id=oi.id),0) cut_pcs,"
-        " coalesce((SELECT sum(di.pcs) FROM dispatch_items di WHERE di.order_item_id=oi.id),0) dispatched_pcs"
+        " coalesce((SELECT sum(di.pcs) FROM dispatch_items di WHERE di.order_item_id=oi.id),0) dispatched_pcs,"
+        " coalesce((SELECT sum(di.qty) FROM dispatch_items di WHERE di.order_item_id=oi.id),0) dispatched_qty,"
+        " coalesce((SELECT sum(CASE WHEN upper(l.unit)='KG' AND oi.uom='mt' THEN l.qty/1000 ELSE l.qty END) FROM job_card_lines l"
+        "  JOIN job_cards j ON j.id=l.job_card_id WHERE l.order_item_id=oi.id AND j.status='Done'),0) produced_qty,"
+        " coalesce((SELECT sum(l.nos) FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id"
+        "  WHERE l.order_item_id=oi.id AND j.status='Done'),0) produced_pcs,"
+        " (coalesce(oi.needs_prod,FALSE) OR coalesce(oi.length_ft,0)>0) prod_item"
         " FROM order_items oi WHERE order_id=%s ORDER BY sort", (rid,)).fetchall()
+    for it in o["items"]:
+        it.update(dispatch_check(it))
     o["cutting"] = c.execute("SELECT * FROM cutting WHERE order_id=%s ORDER BY id", (rid,)).fetchall()
     o["dispatches"] = c.execute("SELECT * FROM dispatches WHERE order_id=%s ORDER BY id", (rid,)).fetchall()
     o["payments"] = c.execute("SELECT p.*, us.name by_name FROM order_payments p LEFT JOIN users us ON us.id=p.created_by"
-                              " WHERE p.order_id=%s ORDER BY p.pay_date, p.id", (rid,)).fetchall()
+                              " WHERE p.order_id=%s ORDER BY p.pay_date, p.id", (rid,)).fetchall() if o.get("source") != "tally" else []
     o["paid"] = D(o["advance"]) + sum((D(p["amount"]) for p in o["payments"]), Decimal(0))
     o["balance"] = D(o["total"]) - o["paid"]
-    o["needs_production"] = any(D(i["length_ft"]) > 0 for i in o["items"])
+    o["needs_production"] = any(i["prod_item"] for i in o["items"])
+    o["tolerance_pct"] = float(TOL * 100)
     return o
+
+
+TOL = Decimal("0.02")   # +-2% between SO qty, production and dispatch
+
+
+def dispatch_check(it):
+    """SO qty vs produced vs dispatched for one item, in the SO unit."""
+    so, made, sent = D(it["qty"]), D(it["produced_qty"]), D(it["dispatched_qty"])
+    can = (made if it["prod_item"] else so) * (1 + TOL) - sent
+    can = min(can, so * (1 + TOL) - sent)
+    flags = []
+    if it["prod_item"] and made > 0 and so > 0 and abs(made - so) > so * TOL:
+        flags.append(f"Produced {made:,.3f} is {(made - so) / so * 100:+.1f}% vs SO")
+    if so > 0 and sent > so * (1 + TOL):
+        flags.append(f"Dispatched {sent:,.3f} is more than SO +{TOL * 100:.0f}%")
+    done = so > 0 and sent >= so * (1 - TOL)
+    return {"can_dispatch": max(can, Decimal(0)).quantize(Decimal("0.001")),
+            "balance_qty": max(so - sent, Decimal(0)).quantize(Decimal("0.001")), "fully_dispatched": done, "flags": flags}
 
 
 def close_if_paid(c, oid):
     """A fully dispatched order whose balance is paid is Closed automatically."""
     c.execute("UPDATE orders o SET status='Closed' WHERE o.id=%s AND o.status='Dispatched' AND o.total-o.advance-"
               "coalesce((SELECT sum(p.amount) FROM order_payments p WHERE p.order_id=o.id),0) <= 0.5", (oid,))
+
+
+# ================================================================ SALES ORDERS FROM TALLY (PDF upload)
+@app.post("/api/orders/tally-upload")
+async def tally_upload(request: Request, name: str = "sales-order.pdf", u=Depends(user), c=Depends(db)):
+    """Body = the PDF printed from Tally (Sales Order / Proforma Invoice / Job Work)."""
+    need(u, "sales", "production", "dispatch")
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "Empty file")
+    if len(data) > MAX_FILE:
+        raise HTTPException(400, "File is larger than 4 MB")
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tally_so
+    try:
+        d = tally_so.parse(data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(400, f"Could not read this PDF ({e.__class__.__name__}). Is it a Tally sales order print?")
+    buyer = d["buyer"] or d["consignee"] or {}
+    if not buyer.get("name"):
+        raise HTTPException(400, "Could not find the buyer name in this PDF")
+    with c.transaction():
+        cu = None
+        if buyer.get("gstin"):
+            cu = c.execute("SELECT id FROM customers WHERE upper(gstin)=%s ORDER BY id LIMIT 1", (buyer["gstin"],)).fetchone()
+        if not cu:
+            cu = c.execute("SELECT id FROM customers WHERE lower(name)=lower(%s) ORDER BY id LIMIT 1", (buyer["name"],)).fetchone()
+        new_customer = not cu
+        if cu:
+            c.execute("UPDATE customers SET gstin=coalesce(nullif(gstin,''),%s), address=coalesce(nullif(address,''),%s) WHERE id=%s",
+                      (buyer.get("gstin"), buyer.get("address") or None, cu["id"]))
+        else:
+            cu = c.execute("INSERT INTO customers(name,gstin,address,state) VALUES(%s,%s,%s,%s) RETURNING id",
+                           (buyer["name"], buyer.get("gstin"), buyer.get("address") or None, buyer.get("state") or "Tamil Nadu")).fetchone()
+        old = c.execute("SELECT id, status FROM orders WHERE so_no=%s", (d["so_no"],)).fetchone()
+        replaced = False
+        if old:
+            busy = c.execute("SELECT (SELECT count(*) FROM job_cards WHERE order_id=%s) jc,"
+                             " (SELECT count(*) FROM dispatches WHERE order_id=%s) dc", (old["id"], old["id"])).fetchone()
+            if busy["jc"] or busy["dc"]:
+                raise HTTPException(400, f"{d['so_no']} is already in the app with {busy['jc']} job card(s) and {busy['dc']} dispatch(es)"
+                                         " - it cannot be replaced. Delete those first or ask admin.")
+            c.execute("DELETE FROM order_items WHERE order_id=%s", (old["id"],))
+            c.execute("DELETE FROM files WHERE owner_type='order' AND owner_id=%s AND name LIKE 'Tally %%'", (old["id"],))
+            oid, replaced = old["id"], True
+            c.execute("UPDATE orders SET customer_id=%s, so_date=%s, total=%s, subtotal=%s, tax=%s, charges=%s, terms=%s, doc_type=%s,"
+                      " gstin=%s, consignee=%s WHERE id=%s",
+                      (cu["id"], d["so_date"], d["total"] or 0, d["subtotal"], d["tax"], json.dumps(d["charges"]), d.get("terms"),
+                       d["doc_type"], buyer.get("gstin"), (d["consignee"] or {}).get("name"), oid))
+        else:
+            q = c.execute("SELECT id, enquiry_id FROM quotes WHERE customer_id=%s AND status IN ('Draft','Sent') "
+                          "AND quote_date >= %s::date - 45 ORDER BY id DESC LIMIT 1", (cu["id"], d["so_date"] or today_ist())).fetchone()
+            oid = c.execute(
+                "INSERT INTO orders(so_no,quote_id,customer_id,so_date,total,subtotal,tax,charges,terms,doc_type,gstin,consignee,status,"
+                "approval_reason,approved_by,approved_at,source,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Approved',"
+                "'Raised in Tally',%s,now(),'tally',%s) RETURNING id",
+                (d["so_no"], q and q["id"], cu["id"], d["so_date"], d["total"] or 0, d["subtotal"], d["tax"], json.dumps(d["charges"]),
+                 d.get("terms"), d["doc_type"], buyer.get("gstin"), (d["consignee"] or {}).get("name"), u["id"], u["id"])).fetchone()["id"]
+            if q:
+                c.execute("UPDATE quotes SET status='Accepted' WHERE id=%s", (q["id"],))
+                if q["enquiry_id"]:
+                    c.execute("UPDATE enquiries SET status='Won' WHERE id=%s", (q["enquiry_id"],))
+        for i, it in enumerate(d["items"]):
+            L = D(it.get("length_m")) / Decimal("0.3048") if it.get("length_m") else None
+            c.execute("INSERT INTO order_items(order_id,description,colour,length_ft,pcs,qty,uom,rate,gst_pct,amount,sort,brand,thickness,"
+                      "item_type,hsn,cuts,notes,length_m,needs_prod) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                      (oid, it["description"], it.get("colour"), L and L.quantize(Decimal("0.001")), it.get("pcs") or 0, it["qty"] or 0,
+                       it["uom"], it["rate"] or 0, 18, it["amount"] or 0, i, it.get("brand"), it.get("thickness"), it.get("type"),
+                       it.get("hsn"), json.dumps(it["cuts"]), it.get("notes") or None, it.get("length_m"), it["needs_prod"]))
+        c.execute("INSERT INTO files(owner_type,owner_id,name,mime,size,data,uploaded_by) VALUES('order',%s,%s,'application/pdf',%s,%s,%s)",
+                  (oid, ("Tally " + name)[:200], len(data), data, u["id"]))
+        c.execute("UPDATE orders SET file_id=(SELECT max(id) FROM files WHERE owner_type='order' AND owner_id=%s) WHERE id=%s", (oid, oid))
+    return {"id": oid, "so_no": d["so_no"], "doc_type": d["doc_type"], "customer": buyer["name"], "new_customer": new_customer,
+            "replaced": replaced, "items": len(d["items"]), "total": d["total"], "warnings": d["warnings"]}
 
 
 @app.post("/api/orders/{rid}/payments")
@@ -873,7 +995,7 @@ async def order_status(rid: int, request: Request, u=Depends(user), c=Depends(db
         raise HTTPException(400, f"Order is {cur['status']} - cannot move to {st}")
     if st == "Closed":
         o = order(rid, u, c)
-        if o["balance"] > Decimal("0.5"):
+        if o.get("source") != "tally" and o["balance"] > Decimal("0.5"):
             raise HTTPException(400, f"Rs {o['balance']:,.2f} is still due - record the payment first")
     if st == "Ready":
         o = order(rid, u, c)
@@ -979,37 +1101,36 @@ async def create_dispatch(rid: int, request: Request, u=Depends(user), c=Depends
         o = order(rid, u, c)
         if o["status"] in ("Pending Approval", "Rejected", "Closed"):
             raise HTTPException(400, f"Order is {o['status']} - cannot dispatch")
-        if o["needs_production"] and o["status"] not in ("Ready",) and not o["dispatches"]:
-            raise HTTPException(400, "Production is not finished - mark the job cards Done (order becomes Ready) before dispatch")
-        if c.execute("SELECT 1 FROM job_cards WHERE order_id=%s AND status<>'Done'", (rid,)).fetchone():
-            raise HTTPException(400, "Some job cards of this order are not Done yet")
         if not (b.get("vehicle_no") or "").strip():
             raise HTTPException(400, "Vehicle number is required")
-        want = {int(i["order_item_id"]): i.get("pcs") for i in b.get("items") or []}
+        want = {int(i["order_item_id"]): i for i in b.get("items") or []}
         lines = []
         for it in o["items"]:
-            bal = D(it["pcs"]) - D(it["dispatched_pcs"])
             if want and it["id"] not in want:
                 continue
-            pcs = D(want.get(it["id"])) if want.get(it["id"]) not in (None, "") else bal
-            if pcs <= 0:
+            w = want.get(it["id"]) or {}
+            if w.get("qty") not in (None, ""):
+                qty = D(w["qty"])
+            else:   # default: what is produced (or ordered, for trading items) and not yet sent
+                qty = min(it["can_dispatch"], (D(it["produced_qty"]) if it["prod_item"] else D(it["qty"])) - D(it["dispatched_qty"]))
+            if qty <= 0:
                 continue
-            if pcs > bal:
-                raise HTTPException(400, f"{it['description']}: only {bal} pcs left to dispatch")
-            qty = (D(it["qty"]) * pcs / D(it["pcs"])) if D(it["pcs"]) > 0 else D(it["qty"])
+            if qty > it["can_dispatch"] + Decimal("0.0005"):
+                why = "produced" if it["prod_item"] and D(it["produced_qty"]) * (1 + TOL) < D(it["qty"]) * (1 + TOL) else "ordered"
+                raise HTTPException(400, f"{it['description']}: only {it['can_dispatch']:,.3f} {it['uom'] or ''} can go "
+                                         f"({why} qty +{TOL * 100:.0f}% minus already dispatched)")
+            pcs = D(w.get("pcs")) if w.get("pcs") not in (None, "") else (
+                (D(it["pcs"]) * qty / D(it["qty"])).quantize(Decimal("1")) if D(it["qty"]) > 0 and D(it["pcs"]) > 0 else Decimal(0))
             lines.append((it["id"], pcs, qty.quantize(Decimal("0.001"))))
         if not lines:
-            raise HTTPException(400, "Nothing left to dispatch on this order")
+            raise HTTPException(400, "Nothing ready to dispatch - production items need a Done job card first")
         b["dc_no"] = next_no(c, "DC")
         b["order_id"] = rid
         b["created_by"] = u["id"]
         d = upsert(c, "dispatches", DISP_F + ["dc_no", "order_id", "created_by"], b)
         for oid, pcs, qty in lines:
             c.execute("INSERT INTO dispatch_items(dispatch_id,order_item_id,pcs,qty) VALUES(%s,%s,%s,%s)", (d["id"], oid, pcs, qty))
-        left = c.execute("SELECT coalesce(sum(oi.pcs),0) - coalesce((SELECT sum(di.pcs) FROM dispatch_items di JOIN order_items x "
-                         "ON x.id=di.order_item_id WHERE x.order_id=%s),0) b FROM order_items oi WHERE oi.order_id=%s",
-                         (rid, rid)).fetchone()["b"]
-        if D(left) <= 0:
+        if all(i["fully_dispatched"] for i in order(rid, u, c)["items"]):
             c.execute("UPDATE orders SET status='Dispatched' WHERE id=%s", (rid,))
             close_if_paid(c, rid)
     return dispatch(d["id"], u, c)
@@ -1501,6 +1622,39 @@ def sales_dashboard(u=Depends(user), c=Depends(db)):
     }
 
 
+@app.get("/api/dispatch-program")
+def dispatch_program(u=Depends(user), c=Depends(db)):
+    out = []
+    for o in c.execute("SELECT o.id FROM orders o WHERE o.status IN ('Approved','In Production','Ready') ORDER BY o.so_date, o.id").fetchall():
+        d = order(o["id"], u, c)
+        prod = [i for i in d["items"] if i["prod_item"]]
+        q = lambda xs, k: sum(D(i[k]) for i in xs)
+        out.append({"id": d["id"], "so_no": d["so_no"], "so_date": d["so_date"], "customer": d["customer"], "status": d["status"],
+                    "items": len(d["items"]), "prod_items": len(prod),
+                    "produced_pct": float(min(q(prod, "produced_qty") / q(prod, "qty") * 100, 999)) if prod and q(prod, "qty") else 0,
+                    "dispatched_pct": float(sum(min(D(i["dispatched_qty"]) / D(i["qty"]), 1) for i in d["items"] if D(i["qty"]) > 0)
+                                            / max(len(d["items"]), 1) * 100),
+                    "ready_items": sum(1 for i in d["items"] if D(i["can_dispatch"]) > 0 and not i["fully_dispatched"]
+                                       and (not i["prod_item"] or D(i["produced_qty"]) > D(i["dispatched_qty"]))),
+                    "flags": [f for i in d["items"] for f in i["flags"]]})
+    return out
+
+
+@app.get("/api/followups")
+def followups(days: int = 7, u=Depends(user), c=Depends(db)):
+    mine = "" if u["role_set"] & {"admin", "approver"} else " AND (x.owner_id=%(me)s OR x.owner_id IS NULL)"
+    a = {"d": days, "me": u["id"]}
+    rows = c.execute("SELECT 'Lead' kind, x.id, x.lead_no no, x.company, x.contact_person contact, x.mobile, x.next_follow_up due,"
+                     " x.remarks action, us.name owner, x.status FROM leads x LEFT JOIN users us ON us.id=x.owner_id"
+                     " WHERE x.next_follow_up IS NOT NULL AND x.next_follow_up <= CURRENT_DATE + %(d)s"
+                     " AND x.status NOT IN ('Converted','Lost')" + mine, a).fetchall()
+    rows += c.execute("SELECT 'Enquiry' kind, x.id, x.enq_no no, cu.name company, cu.contact_person contact, cu.mobile, x.follow_up due,"
+                      " x.requirement action, us.name owner, x.status FROM enquiries x JOIN customers cu ON cu.id=x.customer_id"
+                      " LEFT JOIN users us ON us.id=x.owner_id WHERE x.follow_up IS NOT NULL AND x.follow_up <= CURRENT_DATE + %(d)s"
+                      " AND x.status NOT IN ('Won','Lost')" + mine, a).fetchall()
+    return sorted(rows, key=lambda r: str(r["due"]))
+
+
 @app.get("/api/dashboard")
 def dashboard(u=Depends(user), c=Depends(db)):
     one = lambda sql: c.execute(sql).fetchone()["n"]
@@ -1976,10 +2130,43 @@ def jobcard(rid: int, u=Depends(user), c=Depends(db)):
     return j
 
 
+def tally_lines_for_jc(it, start):
+    """Job card lines for one Tally SO item: one line per cut length, qty in the SO unit."""
+    cuts = it["cuts"] or []
+    unit = {"sqm": "SQM", "mt": "KG", "kg": "KG", "nos": "NOS"}.get(it["uom"], (it["uom"] or "").upper())
+    base = {"brand": (it["brand"] or it["description"] or "")[:60], "thickness": it["thickness"], "colour": it["colour"],
+            "type": it["item_type"] or "", "order_item_id": it["id"], "length_mm": None, "mark": None}
+    rows = cuts or [{"length_m": float(it["length_m"] or 0), "nos": float(it["pcs"] or it["qty"] or 0)}]
+    tot_len = sum(Decimal(str(r.get("length_m") or 0)) * Decimal(str(r.get("nos") or 0)) for r in rows)
+    out = []
+    for k, r in enumerate(rows):
+        lm, nos = Decimal(str(r.get("length_m") or 0)), Decimal(str(r.get("nos") or 0))
+        inches = (lm / Decimal("0.0254") * 4).quantize(Decimal("1"), ROUND_HALF_UP) / 4   # nearest 1/4 inch
+        ft, inch = int(inches // 12), (inches % 12)
+        line = dict(base, sl=start + k, length_ft=ft or None, length_in=inch or None, nos=nos, unit=unit,
+                    sheet_width=r.get("width"))
+        if unit == "SQM" and r.get("width"):            # same area as Tally: width x length
+            line["coil_sw"] = Decimal(str(r["width"]))   # qty = ft x 0.305 x width x nos
+        elif unit == "KG" and tot_len > 0:              # SO tonnes shared over the cut lengths
+            kg = D(it["qty"]) * (1000 if it["uom"] == "mt" else 1)
+            line["qty"] = (kg * lm * nos / tot_len).quantize(Decimal("0.001"))
+            line["qty_manual"] = True
+            line["coil_sw"] = (kg / (tot_len / Decimal("0.3048") * Decimal("0.305"))).quantize(Decimal("0.001")) if tot_len else None
+        elif unit == "SQM":
+            line["qty"] = (D(it["qty"]) * lm * nos / tot_len).quantize(Decimal("0.001")) if tot_len else it["qty"]
+            line["qty_manual"] = True
+        out.append(line)
+    return out
+
+
 def order_lines_for_jc(c, oid, kind):
     out = []
     for i, it in enumerate(c.execute("SELECT oi.*, p.category, p.coil_sw FROM order_items oi LEFT JOIN products p ON p.id=oi.product_id "
                                       "WHERE oi.order_id=%s ORDER BY oi.sort", (oid,)).fetchall()):
+        if it.get("cuts") is not None or it.get("needs_prod"):   # came from a Tally SO
+            if it.get("needs_prod"):
+                out += tally_lines_for_jc(it, len(out) + 1)
+            continue
         unit = {"sqm": "SQM", "kg": "KG", "nos": "NOS"}.get(it["uom"], (it["uom"] or "").upper())
         out.append({"sl": i + 1, "brand": (it["description"] or "")[:60], "colour": it["colour"], "type": "", "sheet_width": None,
                     "length_ft": it["length_ft"], "length_in": it["length_in"], "coil_sw": it["coil_sw"] or None, "nos": it["pcs"],
@@ -2001,7 +2188,7 @@ def refresh_order_from_jobcards(c, oid):
     elif jc["open"]:
         st = "In Production"
     else:
-        missing = c.execute("SELECT count(*) n FROM order_items oi WHERE oi.order_id=%s AND coalesce(oi.length_ft,0)>0 AND NOT EXISTS ("
+        missing = c.execute("SELECT count(*) n FROM order_items oi WHERE oi.order_id=%s AND (coalesce(oi.needs_prod,FALSE) OR coalesce(oi.length_ft,0)>0) AND NOT EXISTS ("
                             "SELECT 1 FROM job_card_lines l JOIN job_cards j ON j.id=l.job_card_id WHERE j.order_id=%s AND l.order_item_id=oi.id)",
                             (oid, oid)).fetchone()["n"]
         st = "In Production" if missing else "Ready"
