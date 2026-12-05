@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C23"
+BUILD = "C24"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -168,6 +168,22 @@ ALTER TABLE order_items ADD COLUMN IF NOT EXISTS cuts JSONB;
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS notes TEXT;
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS length_m NUMERIC(10,4);
 ALTER TABLE order_items ADD COLUMN IF NOT EXISTS needs_prod BOOLEAN DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS jsw_purchases (id SERIAL PRIMARY KEY, plant TEXT, product TEXT, coil_no TEXT UNIQUE, invoice_no TEXT,
+  invoice_date DATE, category TEXT, qty_mt NUMERIC(10,3), price_pmt NUMERIC(12,2), coating TEXT, thickness NUMERIC(6,3),
+  length_m NUMERIC(10,1), colour TEXT, hsn TEXT, transporter TEXT, vehicle_no TEXT, remarks TEXT, source TEXT DEFAULT 'import',
+  created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS jswp_date ON jsw_purchases(invoice_date);
+CREATE INDEX IF NOT EXISTS jswp_inv ON jsw_purchases(invoice_no);
+CREATE TABLE IF NOT EXISTS jsw_credit_notes (id SERIAL PRIMARY KEY, fy TEXT, scheme TEXT, category TEXT, qty_mt NUMERIC(10,3),
+  rate_pmt NUMERIC(12,2), rate_note TEXT, expected NUMERIC(14,2), received NUMERIC(14,2), received_on TEXT, cn_refs TEXT, remarks TEXT,
+  import_key TEXT UNIQUE, created_by INT REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS jsw_prices (id SERIAL PRIMARY KEY, title TEXT, thickness TEXT, width NUMERIC(8,1), gsm NUMERIC(6,1),
+  landed NUMERIC(12,2), mop NUMERIC(12,2), gst NUMERIC(12,2), delivered NUMERIC(12,2), import_key TEXT UNIQUE, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS jsw_pvs (month TEXT PRIMARY KEY, purchase_mt NUMERIC(10,3), sheet_sales_mt NUMERIC(10,3),
+  purlin_sales_mt NUMERIC(10,3), total_sales_mt NUMERIC(10,3));
+CREATE TABLE IF NOT EXISTS jobwork_coils (id SERIAL PRIMARY KEY, received_on DATE, dc_ref TEXT, party TEXT, vehicle_no TEXT,
+  description TEXT, colour TEXT, batch_no TEXT, qty_mt NUMERIC(10,3), meters NUMERIC(10,1), despatch_date TEXT, despatch_ref TEXT,
+  crs_invoice TEXT, remarks TEXT, import_key TEXT UNIQUE, created_at TIMESTAMPTZ DEFAULT now());
 """
 
 DEFAULT_SETTINGS = {
@@ -1778,6 +1794,243 @@ def print_dc(rid: int, u=Depends(user), c=Depends(db)):
 <div class='bar'></div></div></body></html>"""
 
 
+# ================================================================ PURCHASE (JSW tracker)
+def fy_of(d):
+    return f"FY{(d.year if d.month > 3 else d.year - 1) % 100:02d}-{(d.year + 1 if d.month > 3 else d.year) % 100:02d}"
+
+
+def fy_range(fy):
+    m = re.match(r"FY(\d{2})-(\d{2})", fy or "")
+    if not m:
+        return None, None
+    y = 2000 + int(m[1])
+    return dt.date(y, 4, 1), dt.date(y + 1, 4, 1)
+
+
+@app.get("/api/purchase/summary")
+def purchase_summary(fy: str = "", u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts", "production")
+    fy = fy or fy_of(today_ist())
+    d1, d2 = fy_range(fy)
+    months = c.execute(
+        "SELECT to_char(invoice_date,'YYYY-MM') m, sum(qty_mt) mt, sum(qty_mt*price_pmt) val, count(*) coils, count(DISTINCT invoice_no) inv,"
+        " sum(qty_mt) FILTER (WHERE category LIKE 'Colour%%') colour_mt, sum(qty_mt) FILTER (WHERE category='Colour - ECP') ecp_mt,"
+        " sum(qty_mt) FILTER (WHERE category='GL (bare)') gl_mt, sum(qty_mt) FILTER (WHERE category='BPSL / Radiance') bpsl_mt"
+        " FROM jsw_purchases WHERE invoice_date>=%s AND invoice_date<%s GROUP BY 1 ORDER BY 1", (d1, d2)).fetchall()
+    pvs = {r["month"]: r for r in c.execute("SELECT * FROM jsw_pvs WHERE month>=%s AND month<%s",
+                                            (d1.strftime("%Y-%m"), d2.strftime("%Y-%m"))).fetchall()}
+    for m in months:
+        m["sheet"] = pvs.get(m["m"])
+    for k in pvs:
+        if k not in {m["m"] for m in months}:
+            months.append({"m": k, "mt": 0, "sheet": pvs[k]})
+    months.sort(key=lambda r: r["m"])
+    cn = c.execute("SELECT coalesce(sum(coalesce(expected,0)),0) expected, coalesce(sum(coalesce(received,0)),0) received,"
+                   " coalesce(sum(CASE WHEN coalesce(received,0)=0 THEN expected ELSE 0 END),0) pending,"
+                   " count(*) FILTER (WHERE coalesce(received,0)=0 AND coalesce(expected,0)>0) pending_n FROM jsw_credit_notes WHERE fy=%s",
+                   (fy,)).fetchone()
+    fys = [r["fy"] for r in c.execute("SELECT DISTINCT fy FROM (SELECT fy FROM jsw_credit_notes UNION SELECT 'FY'||"
+                                      "to_char(invoice_date - interval '3 months','YY')||'-'||to_char(invoice_date + interval '9 months','YY')"
+                                      " FROM jsw_purchases) x WHERE fy IS NOT NULL ORDER BY 1 DESC")]
+    top = c.execute("SELECT coalesce(colour,'-') k, sum(qty_mt) v FROM jsw_purchases WHERE invoice_date>=%s AND invoice_date<%s"
+                    " GROUP BY 1 ORDER BY 2 DESC LIMIT 10", (d1, d2)).fetchall()
+    plants = c.execute("SELECT coalesce(plant,'-') k, sum(qty_mt) v FROM jsw_purchases WHERE invoice_date>=%s AND invoice_date<%s"
+                       " GROUP BY 1 ORDER BY 2 DESC", (d1, d2)).fetchall()
+    return {"fy": fy, "fys": fys, "months": months, "cn": cn, "colours": top, "plants": plants,
+            "total_mt": sum(D(m.get("mt")) for m in months), "total_val": sum(D(m.get("val")) for m in months)}
+
+
+PUR_F = ["plant", "product", "coil_no", "invoice_no", "invoice_date", "category", "qty_mt", "price_pmt", "coating", "thickness",
+         "length_m", "colour", "hsn", "transporter", "vehicle_no", "remarks"]
+
+
+@app.get("/api/purchase/coils")
+def purchase_coils(fy: str = "", month: str = "", q: str = "", category: str = "", u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts", "production")
+    sql, a = "SELECT * FROM jsw_purchases WHERE TRUE", []
+    if month:
+        sql += " AND to_char(invoice_date,'YYYY-MM')=%s"; a.append(month)
+    elif fy:
+        d1, d2 = fy_range(fy)
+        sql += " AND invoice_date>=%s AND invoice_date<%s"; a += [d1, d2]
+    if category:
+        sql += " AND category=%s"; a.append(category)
+    if q:
+        sql += " AND (coil_no ILIKE %s OR invoice_no ILIKE %s OR colour ILIKE %s OR plant ILIKE %s OR vehicle_no ILIKE %s)"; a += [f"%{q}%"] * 5
+    rows = c.execute(sql + " ORDER BY invoice_date DESC, invoice_no, coil_no LIMIT 2000", a).fetchall()
+    return {"rows": rows, "mt": sum(D(r["qty_mt"]) for r in rows), "value": sum(D(r["qty_mt"]) * D(r["price_pmt"]) for r in rows)}
+
+
+@app.post("/api/purchase/coils")
+@app.put("/api/purchase/coils/{rid}")
+async def purchase_coil_save(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts")
+    b = await request.json()
+    if not (b.get("coil_no") or "").strip() or not b.get("invoice_date"):
+        raise HTTPException(400, "Coil number and invoice date are required")
+    b["coil_no"] = b["coil_no"].strip().upper()
+    if c.execute("SELECT 1 FROM jsw_purchases WHERE coil_no=%s AND id<>%s", (b["coil_no"], rid or 0)).fetchone():
+        raise HTTPException(400, f"Coil {b['coil_no']} is already in the purchase register")
+    if rid:
+        return upsert(c, "jsw_purchases", PUR_F, b, rid)
+    b.update(source="app", created_by=u["id"])
+    return upsert(c, "jsw_purchases", PUR_F + ["source", "created_by"], b)
+
+
+@app.delete("/api/purchase/coils/{rid}")
+def purchase_coil_del(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    c.execute("DELETE FROM jsw_purchases WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
+@app.post("/api/purchase/despatch-upload")
+async def purchase_despatch_upload(request: Request, u=Depends(user), c=Depends(db)):
+    """JSW despatch advice Excel (the 'Despatch.XLSX' download): one row per coil."""
+    need(u, "purchase", "accounts")
+    data = await request.body()
+    try:
+        import openpyxl, io
+        ws = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True).active
+        rows = list(ws.iter_rows(values_only=True))
+    except Exception:
+        raise HTTPException(400, "Could not open this Excel file")
+    hdr = [str(h or "").strip().lower() for h in rows[0]]
+    def col(*names):
+        for n in names:
+            for i, h in enumerate(hdr):
+                if h == n.lower():
+                    return i
+        for n in names:
+            for i, h in enumerate(hdr):
+                if n.lower() in h:
+                    return i
+        return None
+    ix = {k: col(*v) for k, v in {
+        "coil": ("Batch", "Coil No", "Coil Number"), "wt": ("Billed qty", "Net Weight", "Quantity", "Billed Quantity"), "rate": ("Rate", "Price"), "net": ("Net value",),
+        "inv": ("Billing Document", "Invoice No", "Reference"), "date": ("Billing Date", "Invoice Date"), "plant": ("Name 1", "Plant Name", "Plant"),
+        "desc": ("Material Description", "Description"), "colour": ("Colour", "Color"), "veh": ("Truck No", "Vehicle")}.items()}
+    if ix["coil"] is None or ix["wt"] is None:
+        raise HTTPException(400, "This file has no coil / batch and weight columns - is it the JSW despatch Excel?")
+    added, skipped = 0, 0
+    with c.transaction():
+        for r in rows[1:]:
+            coil = str(r[ix["coil"]] or "").strip().upper()
+            if not coil:
+                continue
+            wt = D(r[ix["wt"]])
+            wt = wt / 1000 if wt > 100 else wt
+            dtv = r[ix["date"]] if ix["date"] is not None else None
+            dtv = dtv.date() if isinstance(dtv, dt.datetime) else dtv
+            desc = str(r[ix["desc"]] or "") if ix["desc"] is not None else ""
+            th = re.search(r"(\d\.\d+)\s*(?:MM)?", desc) or next((re.match(r"\s*(\d\.\d+)\s*mm\s*$", str(v)) for v in r
+                                                                   if re.match(r"\s*\d\.\d+\s*mm\s*$", str(v or ""))), None)
+            rate = D(r[ix["rate"]]) if ix["rate"] is not None else Decimal(0)
+            su = col("Sales Unit")
+            if not rate and su is not None and su + 1 < len(r) and isinstance(r[su + 1], (int, float)):
+                rate = D(r[su + 1])   # JSW basic rate per MT sits in the unnamed column after "Sales Unit"
+            if not rate and ix["net"] is not None and wt > 0:
+                rate = (D(r[ix["net"]]) / wt).quantize(Decimal("1"))
+            res = c.execute("INSERT INTO jsw_purchases(plant,product,coil_no,invoice_no,invoice_date,category,qty_mt,price_pmt,thickness,colour,"
+                            "vehicle_no,source,created_by) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'upload',%s) ON CONFLICT(coil_no) DO NOTHING",
+                            (r[ix["plant"]] if ix["plant"] is not None else None, desc[:120] or None, coil,
+                             (str(r[ix["inv"]] or "").strip() or None) if ix["inv"] is not None else None, dtv or today_ist(),
+                             "GL (bare)" if re.search(r"\bGL\b|BARE|SILVERON", desc, re.I) and not re.search(r"PRE.?PAINT|PPGL", desc, re.I)
+                             else "Colour - Regular", wt, rate or None,
+                             th and D(th[1]), str(r[ix["colour"]] or "").strip() or None if ix["colour"] is not None else None,
+                             str(r[ix["veh"]] or "").strip() or None if ix["veh"] is not None else None, u["id"]))
+            added += res.rowcount
+            skipped += 1 - res.rowcount
+    return {"added": added, "skipped": skipped}
+
+
+CN_F = ["fy", "scheme", "category", "qty_mt", "rate_pmt", "rate_note", "expected", "received", "received_on", "cn_refs", "remarks"]
+
+
+@app.get("/api/purchase/credit-notes")
+def credit_notes(fy: str = "", u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts")
+    rows = c.execute("SELECT * FROM jsw_credit_notes WHERE (%s='' OR fy=%s) ORDER BY fy, id", (fy, fy)).fetchall()
+    for r in rows:
+        e, g = D(r["expected"]), D(r["received"])
+        r["status"] = ("Pending" if g == 0 and e > 0 else "Short received" if e > 0 and g < e * Decimal("0.98")
+                       else "Received" if g > 0 else "-")
+        r["short_by"] = max(e - g, Decimal(0)) if g > 0 else None
+    return rows
+
+
+@app.post("/api/purchase/credit-notes")
+@app.put("/api/purchase/credit-notes/{rid}")
+async def credit_note_save(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts")
+    b = await request.json()
+    if not (b.get("scheme") or "").strip():
+        raise HTTPException(400, "Scheme / period is required")
+    if not b.get("expected") and b.get("qty_mt") and b.get("rate_pmt"):
+        b["expected"] = (D(b["qty_mt"]) * D(b["rate_pmt"])).quantize(Decimal("0.01"))
+    b["fy"] = b.get("fy") or fy_of(today_ist())
+    if rid:
+        return upsert(c, "jsw_credit_notes", CN_F, b, rid)
+    b["created_by"] = u["id"]
+    return upsert(c, "jsw_credit_notes", CN_F + ["created_by"], b)
+
+
+@app.delete("/api/purchase/credit-notes/{rid}")
+def credit_note_del(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    c.execute("DELETE FROM jsw_credit_notes WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
+@app.get("/api/purchase/prices")
+def jsw_prices(u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts", "sales")
+    return c.execute("SELECT * FROM jsw_prices ORDER BY id").fetchall()
+
+
+@app.post("/api/purchase/prices")
+async def jsw_price_add(request: Request, u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts")
+    b = await request.json()
+    if not (b.get("title") or "").strip() or not b.get("landed"):
+        raise HTTPException(400, "Price list name and landed price are required")
+    return upsert(c, "jsw_prices", ["title", "thickness", "width", "gsm", "landed", "mop", "gst", "delivered"], b)
+
+
+@app.delete("/api/purchase/prices/{rid}")
+def jsw_price_del(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts")
+    c.execute("DELETE FROM jsw_prices WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
+JW_F = ["received_on", "dc_ref", "party", "vehicle_no", "description", "colour", "batch_no", "qty_mt", "meters", "despatch_date",
+        "despatch_ref", "crs_invoice", "remarks"]
+
+
+@app.get("/api/purchase/jobwork")
+def jobwork(u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "accounts", "production")
+    return c.execute("SELECT * FROM jobwork_coils ORDER BY received_on DESC NULLS LAST, id").fetchall()
+
+
+@app.post("/api/purchase/jobwork")
+@app.put("/api/purchase/jobwork/{rid}")
+async def jobwork_save(request: Request, rid: int = None, u=Depends(user), c=Depends(db)):
+    need(u, "purchase", "production", "accounts")
+    b = await request.json()
+    if not (b.get("party") or "").strip():
+        raise HTTPException(400, "Party (received from) is required")
+    return upsert(c, "jobwork_coils", JW_F, b, rid)
+
+
+@app.delete("/api/purchase/jobwork/{rid}")
+def jobwork_del(rid: int, u=Depends(user), c=Depends(db)):
+    need(u, "admin")
+    c.execute("DELETE FROM jobwork_coils WHERE id=%s", (rid,))
+    return {"ok": True}
+
+
 # ================================================================ PETTY CASH
 PC_F = ["entry_date", "given_to", "account_head", "receipt", "expense", "remarks"]
 
@@ -2358,6 +2611,31 @@ def _imp_products(c, items, deactivate=()):
     return n_new
 
 
+IMP_TABLES = {
+    "jsw_purchases": ("jsw_purchases", ["plant", "product", "coil_no", "invoice_no", "invoice_date", "category", "qty_mt", "price_pmt",
+                                        "coating", "thickness", "length_m", "colour", "hsn", "transporter", "vehicle_no"], "coil_no"),
+    "jsw_credit_notes": ("jsw_credit_notes", ["fy", "scheme", "category", "qty_mt", "rate_pmt", "rate_note", "expected", "received",
+                                              "received_on", "cn_refs", "remarks"], None),
+    "jsw_prices": ("jsw_prices", ["title", "thickness", "width", "gsm", "landed", "mop", "gst", "delivered"], None),
+    "jsw_pvs": ("jsw_pvs", ["month", "purchase_mt", "sheet_sales_mt", "purlin_sales_mt", "total_sales_mt"], "month"),
+    "jobwork_coils": ("jobwork_coils", ["received_on", "dc_ref", "party", "vehicle_no", "description", "colour", "batch_no", "qty_mt",
+                                        "meters", "despatch_date"], None),
+}
+
+
+def _imp_generic(c, section, items, fname):
+    tbl, cols, key = IMP_TABLES[section]
+    before = c.execute(f"SELECT count(*) n FROM {tbl}").fetchone()["n"]
+    with c.cursor() as cur:
+        if key:
+            cur.executemany(f"INSERT INTO {tbl}({','.join(cols)}) VALUES({','.join(['%s'] * len(cols))}) ON CONFLICT({key}) DO NOTHING",
+                            [[x.get(k) for k in cols] for x in items])
+        else:
+            cur.executemany(f"INSERT INTO {tbl}({','.join(cols)},import_key) VALUES({','.join(['%s'] * len(cols))},%s) "
+                            "ON CONFLICT(import_key) DO NOTHING", [[x.get(k) for k in cols] + [f"{fname}:{i}"] for i, x in enumerate(items)])
+    return c.execute(f"SELECT count(*) n FROM {tbl}").fetchone()["n"] - before
+
+
 def _imp_lists(c, items):
     n_new = 0
     for lst, vals in items.items():
@@ -2432,9 +2710,11 @@ def auto_import(c):
                 nk, _ = _imp_coils(c, d.get("coils") or [])
                 npc = _imp_petty(c, d.get("petty_cash") or [])
                 npr = _imp_products(c, d.get("products") or [], d.get("deactivate_codes") or ())
+                extra = {k: _imp_generic(c, k, d[k], f) for k in IMP_TABLES if d.get(k)}
                 c.execute("DELETE FROM import_log WHERE key=%s", ("auto-error:" + f,))
                 c.execute("INSERT INTO import_log(key,info) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING",
-                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nk} coils, {npc} petty cash entries, {npr} products, {nl} list values added automatically"))
+                          (key, f"{ncu} customers, {nld} leads, {nc} job cards, {nk} coils, {npc} petty cash entries, {npr} products, {nl} list values added automatically"
+                           + "".join(f", {v} {k.replace('_', ' ')}" for k, v in extra.items())))
         except Exception as e:
             print("auto import failed", f, e)
             try:

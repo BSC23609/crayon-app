@@ -88,7 +88,7 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 <a data-v="jobs">Production Program</a><a data-v="dprog">Dispatch Program</a><a data-v="disp">Dispatches</a><a data-v="panal">Production Analysis</a>
 <a data-v="cust">Customers</a><a data-v="prod">Products &amp; Rates</a></div></div>
 <div class="mod open pur" id="m_pur"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Purchase</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="coils">Coil Stock</a></div></div>
+<div class="mitems"><a data-v="pdash">Purchase Dashboard</a><a data-v="pcoils">JSW Purchases</a><a data-v="pcn">Credit Notes</a><a data-v="pprice">JSW Price List</a><a data-v="pjw">Job-work Coils</a><a data-v="coils">Coil Stock</a></div></div>
 <div class="mod open" id="m_req"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Requests</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="petty" class="acc">Petty Cash</a></div></div>
 <div class="mod adm" id="m_admin"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Admin</span><i>&#9662;</i></div>
@@ -136,7 +136,7 @@ document.querySelectorAll('.side a[data-v]').forEach(a=>a.onclick=()=>{location.
 window.onhashchange=route;
 function route(){const v=(location.hash.slice(1)||'dash').split('/')[0];document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.v===v));
  const on=document.querySelector('.side a.on');if(on)on.closest('.mod').classList.add('open');
- ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups}[v]||dash)()}
+ ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups,pdash,pcoils,pcn,pprice,pjw}[v]||dash)()}
 
 /* ---------- generic form modal ---------- */
 function field(f,val){const v=val??f.def??'';
@@ -755,6 +755,60 @@ function pcForm(r,kind){const d=window._PC;const rec=r?+r.receipt>0:kind==='r';
 async function pcLock(mo){const[y,m]=mo.split('-').map(Number);const end=new Date(y,m,0);const iso=end.getFullYear()+'-'+String(end.getMonth()+1).padStart(2,'0')+'-'+String(end.getDate()).padStart(2,'0');
  const v=prompt('Lock petty cash up to this date (YYYY-MM-DD). Leave empty to unlock everything.',window._PC.locked_until&&window._PC.locked_until>=iso?'':iso);if(v===null)return;await post('/api/pettycash/lock',{until:v.trim()});toast(v.trim()?'Locked up to '+v.trim():'Unlocked');petty()}
 async function pcDel(id){if(!confirm('Delete this entry?'))return;await api('/api/pettycash/'+id,{method:'DELETE'});toast('Deleted');petty()}
+/* ---------- PURCHASE (JSW tracker) ---------- */
+const mt=v=>v==null||v===''?'':(+v).toLocaleString('en-IN',{minimumFractionDigits:3,maximumFractionDigits:3});
+const ymL=k=>{const[y,m]=k.split('-');return MON[+m-1]+' '+y.slice(2)};
+const fySel=(fys,cur,go)=>`<select style="width:auto" onchange="${go}(this.value)">${fys.map(f=>`<option ${f===cur?'selected':''}>${f}</option>`).join('')}</select>`;
+async function pdash(fy){fy=fy||window._pfy||'';const d=await api('/api/purchase/summary?fy='+encodeURIComponent(fy));window._pfy=d.fy;
+ const k=(l,v,a)=>`<div class="kpi ${a?'a':''}">${l}<b>${v}</b></div>`;
+ $('#view').innerHTML=`<h2>Purchase Dashboard</h2><div class="bar">${fySel(d.fys,d.fy,'pdash')}</div>
+ <div class="kpis">${k('JSW purchased (MT)',mt(d.total_mt))}${k('Purchase value (Rs)',inr(d.total_val))}${k('Credit notes due (Rs)',inr(d.cn.expected))}${k('Received (Rs)',inr(d.cn.received))}${k('Pending CN (Rs)',inr(d.cn.pending)+' <span class="mut">('+d.cn.pending_n+')</span>',1)}</div>
+ <div class="charts"><div class="card cbox"><div class="ctitle">JSW purchase by month</div><div class="csub">MT, ${d.fy}</div>${d.months.length?vbars(d.months.map(m=>({k:ymL(m.m),v:+m.mt||0,x:(m.coils||0)+' coils, '+(m.inv||0)+' invoices'})),'MT'):'<p class="mut">No purchases</p>'}</div>
+ <div class="card cbox"><div class="ctitle">By plant</div><div class="csub">MT</div>${d.plants.length?hbars(d.plants.map(x=>({k:x.k,v:+x.v})),'MT'):'<p class="mut">-</p>'}</div></div>
+ <div class="sec"><h4>Purchase vs sales by month</h4>${table([{l:'Month',f:r=>ymL(r.m)},{l:'Purchased (MT)',r:1,f:r=>mt(r.mt)},{l:'Colour',r:1,f:r=>mt(r.colour_mt)},{l:'of which ECP',r:1,f:r=>mt(r.ecp_mt)},{l:'GL / bare',r:1,f:r=>mt(r.gl_mt)},{l:'BPSL / Radiance',r:1,f:r=>mt(r.bpsl_mt)},{l:'Value (Rs)',r:1,f:r=>r.val?inr(r.val):''},
+  {l:'Sheet: purchase (MT)',r:1,f:r=>mt(r.sheet&&r.sheet.purchase_mt)},{l:'Sheet sales (MT)',r:1,f:r=>mt(r.sheet&&r.sheet.sheet_sales_mt)},{l:'Purlin sales (MT)',r:1,f:r=>mt(r.sheet&&r.sheet.purlin_sales_mt)},{l:'Total sales (MT)',r:1,f:r=>mt(r.sheet&&r.sheet.total_sales_mt)}],d.months,1)}
+ <p class="mut" style="font-size:12px">"Sheet" columns come from your Purchase Vs Sales sheet. Click a month to see its coils.</p></div>
+ <div class="charts"><div class="card cbox"><div class="ctitle">Top colours</div><div class="csub">MT, ${d.fy}</div>${hbars(d.colours.map(x=>({k:x.k,v:+x.v})),'MT')}</div></div>`;
+ bindRows(d.months,r=>{window._pcq={month:r.m};location.hash='pcoils'});document.querySelectorAll('#view svg').forEach(chHover)}
+const PCAT=['Colour - Regular','Colour - ECP','GL (bare)','BPSL / Radiance'];
+async function pcoils(){const f=window._pcq||{fy:window._pfy||''};window._pcq=f;
+ const qs=new URLSearchParams(Object.entries(f).filter(([k,v])=>v));const d=await api('/api/purchase/coils?'+qs);window._PC2=d;
+ $('#view').innerHTML=`<h2>JSW Purchases</h2><div class="bar"><input placeholder="Search coil / invoice / colour / vehicle" style="width:260px" value="${esc(f.q||'')}" onchange="window._pcq.q=this.value;pcoils()">
+ <input type="month" style="width:auto" value="${esc(f.month||'')}" onchange="window._pcq.month=this.value;pcoils()">
+ <select style="width:auto" onchange="window._pcq.category=this.value;pcoils()"><option value="">All types</option>${PCAT.map(c=>`<option ${c===f.category?'selected':''}>${c}</option>`).join('')}</select>
+ ${f.month||f.q||f.category?'<button class="btn ghost" onclick="window._pcq={};pcoils()">Clear</button>':''}<span class="sp"></span>
+ ${has('purchase','accounts')?`<label class="btn ghost">Upload JSW despatch Excel<input type="file" accept=".xlsx,.xls" hidden onchange="pDespUp(this.files[0])"></label><button class="btn" onclick="pCoilForm()">+ Add coil</button>`:''}</div>
+ <p class="mut">${d.rows.length} coils · ${mt(d.mt)} MT · Rs ${inr(d.value)}${d.rows.length>=2000?' (first 2000 - narrow the search)':''}</p>
+ ${table([{l:'Invoice date',k:'invoice_date'},{l:'Invoice no',k:'invoice_no'},{l:'Plant',k:'plant'},{l:'Coil no',k:'coil_no'},{l:'Type',k:'category'},{l:'Thk',r:1,f:r=>r.thickness?n3(r.thickness):''},{l:'Colour',k:'colour'},{l:'Qty (MT)',r:1,f:r=>mt(r.qty_mt)},{l:'Rate / MT',r:1,f:r=>r.price_pmt?inr(r.price_pmt):''},{l:'Vehicle',k:'vehicle_no'}],d.rows,1)}`;
+ bindRows(d.rows,r=>pCoilForm(r))}
+function pCoilForm(r){form(r?'Coil '+r.coil_no:'Add JSW coil',[{k:'coil_no',l:'Coil no',req:1},{k:'invoice_no',l:'Invoice no'},{k:'invoice_date',l:'Invoice date',type:'date',def:today(),req:1},{k:'plant',l:'Plant'},{k:'category',l:'Type',type:'select',opts:PCAT},{k:'qty_mt',l:'Qty (MT)',type:'number'},{k:'price_pmt',l:'Rate per MT (Rs)',type:'number'},{k:'thickness',l:'Thickness (mm)',type:'number'},{k:'coating',l:'Coating'},{k:'colour',l:'Colour'},{k:'length_m',l:'Length (m)',type:'number'},{k:'hsn',l:'HSN'},{k:'transporter',l:'Transporter'},{k:'vehicle_no',l:'Vehicle no'},{k:'remarks',l:'Remarks',wide:1}],r,
+ async b=>{r?await put('/api/purchase/coils/'+r.id,b):await post('/api/purchase/coils',b);closeM();toast('Saved');pcoils()},r&&has('admin')?`<div class="mut" style="margin-top:6px"><a href="#" onclick="event.preventDefault();pCoilDel(${r.id})">Delete this coil</a></div>`:'')}
+async function pCoilDel(id){if(!confirm('Delete this coil from the purchase register?'))return;await api('/api/purchase/coils/'+id,{method:'DELETE'});closeM();toast('Deleted');pcoils()}
+async function pDespUp(f){if(!f)return;const r=await fetch('/api/purchase/despatch-upload',{method:'POST',body:f,credentials:'same-origin'});const j=await r.json();if(!r.ok)return toast(j.detail||'Upload failed',1);toast(j.added+' coils added'+(j.skipped?', '+j.skipped+' already there':''));pcoils()}
+async function pcn(fy){fy=fy??window._cnfy??'';window._cnfy=fy;const rows=await api('/api/purchase/credit-notes?fy='+encodeURIComponent(fy));const fys=[...new Set([fy,...(window._cnfys||[])])];
+ if(!window._cnfys){const all=await api('/api/purchase/credit-notes');window._cnfys=[...new Set(all.map(x=>x.fy))].reverse()}
+ const sum=k=>rows.reduce((a,r)=>a+(+r[k]||0),0),pend=rows.filter(r=>r.status==='Pending'),short=rows.filter(r=>r.status==='Short received');
+ const k=(l,v,a)=>`<div class="kpi ${a?'a':''}">${l}<b>${v}</b></div>`;
+ $('#view').innerHTML=`<h2>JSW Credit Notes</h2><div class="bar"><select style="width:auto" onchange="pcn(this.value)"><option value="">All years</option>${window._cnfys.map(f=>`<option ${f===fy?'selected':''}>${f}</option>`).join('')}</select><span class="sp"></span>${has('purchase','accounts')?'<button class="btn" onclick="pcnForm()">+ Add scheme / CN</button>':''}</div>
+ <div class="kpis">${k('Due from JSW (Rs)',inr(sum('expected')))}${k('Received (Rs)',inr(sum('received')))}${k('Pending (Rs)',inr(pend.reduce((a,r)=>a+(+r.expected||0),0))+' <span class="mut">('+pend.length+')</span>',1)}${k('Short received (Rs)',inr(short.reduce((a,r)=>a+(+r.short_by||0),0))+' <span class="mut">('+short.length+')</span>')}</div>
+ ${table([{l:'FY',k:'fy'},{l:'Scheme / period',k:'scheme'},{l:'Type',k:'category'},{l:'Qty (MT)',r:1,f:r=>mt(r.qty_mt)},{l:'Rs / MT',r:1,f:r=>r.rate_pmt?inr(r.rate_pmt):esc(r.rate_note||'')},{l:'Due (Rs)',r:1,f:r=>r.expected?inr(r.expected):''},{l:'Received (Rs)',r:1,f:r=>r.received?inr(r.received):''},{l:'Date',k:'received_on'},{l:'CN ref',f:r=>esc((r.cn_refs||'').slice(0,30))},{l:'Status',f:r=>r.status==='-'?'':`<span class="pill ${r.status==='Received'?'green':r.status==='Pending'?'red':'amber'}">${r.status}</span>`},{l:'Remarks',f:r=>esc((r.remarks||'').slice(0,40))}],rows,1)}`;
+ bindRows(rows,r=>pcnForm(r))}
+function pcnForm(r){form(r?'Credit note - '+r.scheme:'Add JSW scheme / credit note',[{k:'fy',l:'Financial year (e.g. FY26-27)',def:window._cnfy||''},{k:'scheme',l:'Scheme / period (e.g. DEC PS COLOUR)',req:1},{k:'category',l:'Type',type:'select',opts:['Colour','Bare / GL']},{k:'qty_mt',l:'Qty (MT)',type:'number'},{k:'rate_pmt',l:'Support Rs per MT',type:'number'},{k:'expected',l:'Amount due (Rs) - blank = qty x rate',type:'number'},{k:'received',l:'Amount received (Rs)',type:'number'},{k:'received_on',l:'Received on'},{k:'cn_refs',l:'Credit note no(s)'},{k:'remarks',l:'Remarks',wide:1}],r,
+ async b=>{r?await put('/api/purchase/credit-notes/'+r.id,b):await post('/api/purchase/credit-notes',b);closeM();toast('Saved');window._cnfys=null;pcn()},r&&has('admin')?`<div class="mut" style="margin-top:6px"><a href="#" onclick="event.preventDefault();pcnDel(${r.id})">Delete</a></div>`:'')}
+async function pcnDel(id){if(!confirm('Delete this credit note row?'))return;await api('/api/purchase/credit-notes/'+id,{method:'DELETE'});closeM();pcn()}
+async function pprice(t){const rows=await api('/api/purchase/prices');const titles=[...new Set(rows.map(r=>r.title))];t=t||window._ppt||titles.find(x=>/NOVEMBER/i.test(x))||titles[0];window._ppt=t;
+ const sel=rows.filter(r=>r.title===t);
+ $('#view').innerHTML=`<h2>JSW Price List</h2><div class="bar"><select style="max-width:520px" onchange="pprice(this.value)">${titles.map(x=>`<option ${x===t?'selected':''}>${esc(x)}</option>`).join('')}</select><span class="sp"></span>${has('purchase','accounts')?'<button class="btn" onclick="ppForm()">+ Add price row</button>':''}</div>
+ ${table([{l:'Thickness',k:'thickness'},{l:'Width',r:1,f:r=>r.width?n3(r.width):''},{l:'GSM',r:1,f:r=>r.gsm?n3(r.gsm):''},{l:'Landed / basic (Rs/MT)',r:1,f:r=>inr(r.landed)},{l:'MOP',r:1,f:r=>r.mop?inr(r.mop):''},{l:'GST 18%',r:1,f:r=>r.gst?inr(r.gst):''},{l:'Delivered',r:1,f:r=>r.delivered?inr(r.delivered):''},{l:'',f:r=>has('purchase','accounts')?`<button class="btn sm ghost" onclick="ppDel(${r.id})">Delete</button>`:''}],sel)}`}
+function ppForm(){form('Add JSW price row',[{k:'title',l:'Price list name (e.g. Colouron+ DECEMBER 2026)',def:window._ppt,req:1},{k:'thickness',l:'Thickness'},{k:'width',l:'Width',type:'number',def:1220},{k:'gsm',l:'GSM',type:'number'},{k:'landed',l:'Landed / basic price (Rs/MT)',type:'number',req:1},{k:'mop',l:'MOP',type:'number'},{k:'gst',l:'GST',type:'number'},{k:'delivered',l:'Delivered price',type:'number'}],null,
+ async b=>{await post('/api/purchase/prices',b);closeM();window._ppt=b.title;pprice()})}
+async function ppDel(id){if(!confirm('Delete this price row?'))return;await api('/api/purchase/prices/'+id,{method:'DELETE'});pprice()}
+async function pjw(){const rows=await api('/api/purchase/jobwork');const tot=rows.reduce((a,r)=>a+(+r.qty_mt||0),0);
+ $('#view').innerHTML=`<h2>Job-work Coils (customer coils received)</h2><div class="bar"><span class="mut">${rows.length} coils · ${mt(tot)} MT</span><span class="sp"></span>${has('purchase','production','accounts')?'<button class="btn" onclick="pjwForm()">+ Coil received</button>':''}</div>
+ ${table([{l:'Received',k:'received_on'},{l:'DC ref',k:'dc_ref'},{l:'From',k:'party'},{l:'Vehicle',k:'vehicle_no'},{l:'Material',k:'description'},{l:'Colour',k:'colour'},{l:'Batch',k:'batch_no'},{l:'Qty (MT)',r:1,f:r=>mt(r.qty_mt)},{l:'Meters',r:1,f:r=>r.meters?n3(r.meters):''},{l:'Despatched',k:'despatch_date'},{l:'CRS invoice',k:'crs_invoice'}],rows,1)}`;
+ bindRows(rows,r=>pjwForm(r))}
+function pjwForm(r){form(r?'Job-work coil '+(r.batch_no||''):'Customer coil received',[{k:'received_on',l:'Received on',type:'date',def:today()},{k:'party',l:'Received from',req:1},{k:'dc_ref',l:'Their DC ref'},{k:'vehicle_no',l:'Vehicle'},{k:'description',l:'Material',wide:1},{k:'colour',l:'Colour'},{k:'batch_no',l:'Batch / coil no'},{k:'qty_mt',l:'Qty (MT)',type:'number'},{k:'meters',l:'Meters',type:'number'},{k:'despatch_date',l:'Despatched on'},{k:'despatch_ref',l:'Despatch DC / DO'},{k:'crs_invoice',l:'CRS invoice'},{k:'remarks',l:'Remarks',wide:1}],r,
+ async b=>{r?await put('/api/purchase/jobwork/'+r.id,b):await post('/api/purchase/jobwork',b);closeM();toast('Saved');pjw()})}
 /* ---------- users & settings ---------- */
 const ROLES='admin, sales, approver, production, purchase, dispatch, accounts';
 async function users(){USERS=await api('/api/users');
