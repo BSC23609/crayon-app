@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C24"
+BUILD = "C25"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -184,6 +184,23 @@ CREATE TABLE IF NOT EXISTS jsw_pvs (month TEXT PRIMARY KEY, purchase_mt NUMERIC(
 CREATE TABLE IF NOT EXISTS jobwork_coils (id SERIAL PRIMARY KEY, received_on DATE, dc_ref TEXT, party TEXT, vehicle_no TEXT,
   description TEXT, colour TEXT, batch_no TEXT, qty_mt NUMERIC(10,3), meters NUMERIC(10,1), despatch_date TEXT, despatch_ref TEXT,
   crs_invoice TEXT, remarks TEXT, import_key TEXT UNIQUE, created_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE users ADD COLUMN IF NOT EXISTS department TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS designation TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS manager_id INT REFERENCES users(id);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS emp_no TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS expense_category TEXT;
+CREATE TABLE IF NOT EXISTS gatepasses (id SERIAL PRIMARY KEY, ref_no TEXT UNIQUE, type TEXT NOT NULL DEFAULT 'gatepass',
+  on_duty BOOLEAN DEFAULT FALSE, req_date DATE NOT NULL DEFAULT CURRENT_DATE, requester_id INT REFERENCES users(id), purpose TEXT,
+  out_time TEXT, in_time TEXT, approver_id INT REFERENCES users(id), status TEXT NOT NULL DEFAULT 'Pending',
+  actioned_by INT REFERENCES users(id), actioned_at TIMESTAMPTZ, reject_reason TEXT, action_token TEXT, returned_at TIMESTAMPTZ,
+  return_note TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS gatepass_req ON gatepasses(requester_id);
+CREATE TABLE IF NOT EXISTS expense_claims (id SERIAL PRIMARY KEY, ref_no TEXT UNIQUE, user_id INT REFERENCES users(id),
+  form_type TEXT NOT NULL DEFAULT 'conveyance', period TEXT, lines JSONB NOT NULL DEFAULT '[]', total NUMERIC(12,2) DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'Draft', approver_id INT REFERENCES users(id), approved_by INT REFERENCES users(id), approved_at TIMESTAMPTZ,
+  review_note TEXT, flags JSONB, paid_at TIMESTAMPTZ, paid_by INT REFERENCES users(id), paid_mode TEXT, paid_ref TEXT,
+  petty_cash_id INT, action_token TEXT, submitted_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS claims_user ON expense_claims(user_id);
 """
 
 DEFAULT_SETTINGS = {
@@ -194,6 +211,10 @@ DEFAULT_SETTINGS = {
     "company_address": "",
     "company_phone": "74012 33000",
     "company_email": "info@crayonroofings.com",
+    "rate_bike": "3.5", "rate_car": "5", "food_limit_day": "500", "accom_limit_day": "1000",
+    "gatepass_max_hours": "4", "requests_fallback_approver": "",
+    "wa_tpl_gatepass_request": "crayon_gatepass_request", "wa_tpl_gatepass_result": "crayon_gatepass_result",
+    "wa_tpl_claim_request": "crayon_claim_request", "wa_tpl_claim_result": "crayon_claim_result",
     "quote_terms": "1. Prices are ex-works unless freight is shown.\n2. GST as applicable.\n3. 100% payment before dispatch unless credit is approved.\n4. Lengths are cut to order; cut sheets are not returnable.\n5. Quote valid till the date shown.",
 }
 
@@ -405,6 +426,28 @@ def send_wa_code(number, code):
         raise HTTPException(502, "WhatsApp could not deliver to the mobile number on your account. Ask your admin to check it.")
 
 
+APP_URL = os.environ.get("APP_URL", "https://app.crayonroofings.com").rstrip("/")
+
+
+def wa_template(mobile, template, params):
+    """Best-effort WhatsApp template message (notifications). Never raises; returns True when WATI accepted it."""
+    num = wa_number(mobile)
+    if not (WA_READY and num and template):
+        return False
+    tok = WATI_TOKEN if WATI_TOKEN.lower().startswith("bearer ") else "Bearer " + WATI_TOKEN
+    body = json.dumps({"template_name": template, "broadcast_name": template,
+                       "parameters": [{"name": k, "value": (str(v) if v not in (None, "") else "-")[:900]} for k, v in params.items()]}).encode()
+    try:
+        req = urllib.request.Request(f"{WATI_URL}/api/v1/sendTemplateMessage?whatsappNumber={num}", data=body, method="POST",
+                                     headers={"Authorization": tok, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            j = json.loads(r.read() or b"{}")
+        return j.get("result") is not False
+    except Exception as e:
+        print("WATI send failed", template, e)
+        return False
+
+
 def _code_hash(uid, code):
     return hmac.new(SECRET.encode(), f"reset:{uid}:{code}".encode(), "sha256").hexdigest()
 
@@ -524,7 +567,8 @@ async def save_product(request: Request, rid: int = None, u=Depends(user), c=Dep
 
 @app.get("/api/users")
 def users(u=Depends(user), c=Depends(db)):
-    return c.execute("SELECT id,name,email,mobile,roles,active FROM users ORDER BY name").fetchall()
+    return c.execute("SELECT u.id,u.name,u.email,u.mobile,u.roles,u.active,u.department,u.designation,u.manager_id,u.emp_no,"
+                     "u.expense_category,m.name manager FROM users u LEFT JOIN users m ON m.id=u.manager_id ORDER BY u.name").fetchall()
 
 
 @app.post("/api/users")
@@ -538,7 +582,11 @@ async def save_user(request: Request, rid: int = None, u=Depends(user), c=Depend
         b["pw_hash"] = hash_pw(b["password"])
     elif not rid:
         raise HTTPException(400, "Password is required for a new user")
-    row = upsert(c, "users", ["name", "email", "mobile", "roles", "active", "pw_hash"], b, rid)
+    if rid and str(b.get("manager_id") or "") == str(rid):
+        raise HTTPException(400, "A person cannot be their own reporting manager")
+    b["manager_id"] = int(b["manager_id"]) if str(b.get("manager_id") or "").isdigit() else None
+    row = upsert(c, "users", ["name", "email", "mobile", "roles", "active", "pw_hash", "department", "designation", "manager_id",
+                              "emp_no", "expense_category"], b, rid)
     row.pop("pw_hash", None)
     return row
 
@@ -2031,6 +2079,327 @@ def jobwork_del(rid: int, u=Depends(user), c=Depends(db)):
     return {"ok": True}
 
 
+# ================================================================ REQUESTS: gate pass / outpass + expense claims
+def approver_for(c, u):
+    """Reporting manager, else the fallback approver from Settings, else the first admin."""
+    me = c.execute("SELECT manager_id FROM users WHERE id=%s", (u["id"],)).fetchone()
+    for uid in ((me or {}).get("manager_id"), settings(c).get("requests_fallback_approver")):
+        if str(uid or "").isdigit() and int(uid) != u["id"]:
+            r = c.execute("SELECT id,name,mobile FROM users WHERE id=%s AND active", (int(uid),)).fetchone()
+            if r:
+                return r
+    return c.execute("SELECT id,name,mobile FROM users WHERE active AND roles LIKE '%%admin%%' AND id<>%s ORDER BY id LIMIT 1",
+                     (u["id"],)).fetchone() or c.execute("SELECT id,name,mobile FROM users WHERE id=%s", (u["id"],)).fetchone()
+
+
+def can_act(u, row):
+    return row["approver_id"] == u["id"] or "admin" in u["role_set"]
+
+
+@app.get("/api/requests/meta")
+def requests_meta(u=Depends(user), c=Depends(db)):
+    s = settings(c)
+    ap = approver_for(c, u)
+    pend = c.execute("SELECT (SELECT count(*) FROM gatepasses WHERE status='Pending' AND approver_id=%(u)s) gp,"
+                     " (SELECT count(*) FROM expense_claims WHERE status='Pending' AND approver_id=%(u)s) cl", {"u": u["id"]}).fetchone()
+    return {"approver": ap and ap["name"], "rate_bike": s["rate_bike"], "rate_car": s["rate_car"], "food_limit_day": s["food_limit_day"],
+            "accom_limit_day": s["accom_limit_day"], "max_hours": s["gatepass_max_hours"], "pending": pend}
+
+
+GP_Q = ("SELECT g.*, r.name requester, r.department, r.mobile requester_mobile, a.name approver, x.name actioned_by_name"
+        " FROM gatepasses g LEFT JOIN users r ON r.id=g.requester_id LEFT JOIN users a ON a.id=g.approver_id"
+        " LEFT JOIN users x ON x.id=g.actioned_by")
+
+
+def _hm(s):
+    m = re.match(r"\s*(\d{1,2}):(\d{2})", s or "")
+    return int(m[1]) * 60 + int(m[2]) if m else None
+
+
+@app.post("/api/gatepass")
+async def gatepass_new(request: Request, u=Depends(user), c=Depends(db)):
+    b = await request.json()
+    typ = b.get("type")
+    if typ not in ("gatepass", "outpass", "late_arrival"):
+        raise HTTPException(400, "Choose Gate pass, Outpass or Late arrival")
+    if not (b.get("purpose") or "").strip():
+        raise HTTPException(400, "Purpose is required")
+    if not b.get("out_time"):
+        raise HTTPException(400, "In-time is required" if typ == "late_arrival" else "Out-time is required")
+    day = b.get("req_date") or today_ist().isoformat()
+    now = dt.datetime.now(IST)
+    t_out = _hm(b["out_time"])
+    if day == now.date().isoformat() and t_out is not None:
+        mins = now.hour * 60 + now.minute
+        if typ == "late_arrival" and t_out > mins + 2:
+            raise HTTPException(400, "In-time cannot be in the future - enter the time you actually arrived")
+        if typ != "late_arrival" and t_out < mins - 2:
+            raise HTTPException(400, "Out-time cannot be in the past - choose the current time or later")
+    if typ == "gatepass":
+        t_in = _hm(b.get("in_time"))
+        if t_in is None:
+            raise HTTPException(400, "Expected return time is required for a gate pass")
+        if t_in <= t_out:
+            raise HTTPException(400, "Return time must be later than the out-time (check AM / PM)")
+        mx = int(settings(c).get("gatepass_max_hours") or 4)
+        if t_in - t_out > mx * 60:
+            raise HTTPException(400, f"A gate pass can be for at most {mx} hours - use an Outpass for longer")
+    ap = approver_for(c, u)
+    tok = secrets.token_urlsafe(18)
+    with c.transaction():
+        row = c.execute("INSERT INTO gatepasses(ref_no,type,on_duty,req_date,requester_id,purpose,out_time,in_time,approver_id,action_token)"
+                        " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id, ref_no",
+                        (next_no(c, "GP"), typ, bool(b.get("on_duty")), day, u["id"], b["purpose"].strip(), b["out_time"],
+                         b.get("in_time") if typ == "gatepass" else None, ap["id"], tok)).fetchone()
+    label = {"gatepass": "Gate pass", "outpass": "Outpass", "late_arrival": "Late arrival"}[typ]
+    wa_template(ap["mobile"], settings(c).get("wa_tpl_gatepass_request"),
+                {"name": ap["name"], "ref": row["ref_no"], "requester": u["name"], "type": label, "purpose": b["purpose"].strip(),
+                 "date": day, "time": b["out_time"] + (" - " + b["in_time"] if b.get("in_time") else ""), "token": tok})
+    return {**row, "approver": ap["name"]}
+
+
+@app.get("/api/gatepass")
+def gatepass_list(scope: str = "mine", u=Depends(user), c=Depends(db)):
+    if scope == "approvals":
+        return c.execute(GP_Q + " WHERE g.approver_id=%s ORDER BY (g.status='Pending') DESC, g.id DESC LIMIT 300", (u["id"],)).fetchall()
+    if scope in ("all", "out"):
+        need(u, "admin", "approver", "accounts")
+        if scope == "out":
+            return c.execute(GP_Q + " WHERE g.status='Approved' AND g.type='gatepass' AND g.returned_at IS NULL AND g.req_date=CURRENT_DATE"
+                             " ORDER BY g.out_time").fetchall()
+        return c.execute(GP_Q + " ORDER BY g.id DESC LIMIT 500").fetchall()
+    return c.execute(GP_Q + " WHERE g.requester_id=%s ORDER BY g.id DESC LIMIT 200", (u["id"],)).fetchall()
+
+
+def gatepass_act(c, gid, actor, decision, reason=None):
+    g = c.execute(GP_Q + " WHERE g.id=%s", (gid,)).fetchone()
+    if not g:
+        raise HTTPException(404, "Not found")
+    if g["status"] != "Pending":
+        raise HTTPException(400, f"Already {g['status'].lower()}")
+    if decision == "reject" and not (reason or "").strip():
+        raise HTTPException(400, "Give a reason for rejecting")
+    st = "Approved" if decision == "approve" else "Rejected"
+    c.execute("UPDATE gatepasses SET status=%s, actioned_by=%s, actioned_at=now(), reject_reason=%s, action_token=NULL WHERE id=%s",
+              (st, actor["id"], reason if st == "Rejected" else None, gid))
+    label = {"gatepass": "Gate pass", "outpass": "Outpass", "late_arrival": "Late arrival"}.get(g["type"], g["type"])
+    wa_template(g["requester_mobile"], settings(c).get("wa_tpl_gatepass_result"),
+                {"name": g["requester"], "ref": g["ref_no"], "type": label, "status": st, "approver": actor["name"],
+                 "reason": reason or "-", "id": gid})
+    return st
+
+
+@app.post("/api/gatepass/{gid}/{decision}")
+async def gatepass_decide(gid: int, decision: str, request: Request, u=Depends(user), c=Depends(db)):
+    b = await request.json() if (await request.body()) else {}
+    g = c.execute("SELECT * FROM gatepasses WHERE id=%s", (gid,)).fetchone()
+    if not g:
+        raise HTTPException(404, "Not found")
+    if decision == "return":
+        if g["requester_id"] != u["id"] and not u["role_set"] & {"admin", "approver"}:
+            raise HTTPException(403, "Not allowed")
+        if g["status"] != "Approved" or g["returned_at"]:
+            raise HTTPException(400, "Only an approved pass that is still out can be marked returned")
+        c.execute("UPDATE gatepasses SET returned_at=now(), return_note=%s WHERE id=%s", (b.get("note"), gid))
+        return {"ok": True}
+    if decision == "cancel":
+        if g["requester_id"] != u["id"] or g["status"] != "Pending":
+            raise HTTPException(400, "Only your own pending request can be cancelled")
+        c.execute("UPDATE gatepasses SET status='Cancelled', action_token=NULL WHERE id=%s", (gid,))
+        return {"ok": True}
+    if decision not in ("approve", "reject"):
+        raise HTTPException(404, "Unknown action")
+    if not can_act(u, g):
+        raise HTTPException(403, "This request is with " + (c.execute("SELECT name FROM users WHERE id=%s", (g["approver_id"],)).fetchone() or {}).get("name", "another approver"))
+    return {"status": gatepass_act(c, gid, u, decision, b.get("reason"))}
+
+
+# ---- expense claims
+def claim_calc(c, form_type, lines, cat=None):
+    s = settings(c)
+    rate = {"bike": D(s["rate_bike"]), "car": D(s["rate_car"])}
+    out, flags, total = [], [], Decimal(0)
+    for l in lines or []:
+        l = dict(l)
+        if form_type == "conveyance":
+            km = D(l.get("km"))
+            if km <= 0:
+                continue
+            veh = l.get("vehicle") if l.get("vehicle") in rate else "bike"
+            l.update(vehicle=veh, km=km, rate=rate[veh], amount=(km * rate[veh]).quantize(Decimal("0.01")))
+        else:
+            l["amount"] = D(l.get("amount"))
+            if l["amount"] <= 0:
+                continue
+            lim = {"food": D(s["food_limit_day"]), "accommodation": D(s["accom_limit_day"])}.get((l.get("head") or "").lower())
+            if lim and l["amount"] > lim:
+                flags.append(f"{l.get('date') or ''} {l.get('head')}: Rs {l['amount']:,.0f} is over the Rs {lim:,.0f} daily limit")
+        total += l["amount"]
+        out.append(l)
+    return out, total.quantize(Decimal("0.01")), flags
+
+
+CL_Q = ("SELECT x.*, u.name employee, u.mobile employee_mobile, u.department, a.name approver, p.name approved_by_name, pb.name paid_by_name"
+        " FROM expense_claims x LEFT JOIN users u ON u.id=x.user_id LEFT JOIN users a ON a.id=x.approver_id"
+        " LEFT JOIN users p ON p.id=x.approved_by LEFT JOIN users pb ON pb.id=x.paid_by")
+
+
+@app.get("/api/claims")
+def claims_list(scope: str = "mine", u=Depends(user), c=Depends(db)):
+    if scope == "approvals":
+        return c.execute(CL_Q + " WHERE x.approver_id=%s AND x.status<>'Draft' ORDER BY (x.status='Pending') DESC, x.id DESC LIMIT 300",
+                         (u["id"],)).fetchall()
+    if scope == "payments":
+        need(u, "accounts")
+        return c.execute(CL_Q + " WHERE x.status IN ('Approved','Paid') ORDER BY (x.status='Approved') DESC, x.id DESC LIMIT 300").fetchall()
+    if scope == "all":
+        need(u, "admin", "accounts")
+        return c.execute(CL_Q + " ORDER BY x.id DESC LIMIT 500").fetchall()
+    return c.execute(CL_Q + " WHERE x.user_id=%s ORDER BY x.id DESC LIMIT 200", (u["id"],)).fetchall()
+
+
+@app.get("/api/claims/gps-trips")
+def claim_gps(period: str, u=Depends(user), c=Depends(db)):
+    """My tracked field trips of the month (Travel / KM) to fill a conveyance claim."""
+    return c.execute("SELECT t.trip_date::text date, round(coalesce(t.road_km,t.gps_km,0)::numeric,1) km, coalesce(t.vehicle,'bike') vehicle,"
+                     " concat_ws(' > ', nullif(t.start_place,''), (SELECT string_agg(coalesce(p.label,''),' > ' ORDER BY p.ts) FROM trip_points p"
+                     "  WHERE p.trip_id=t.id AND p.kind='visit'), nullif(t.end_place,'')) places FROM trips t"
+                     " WHERE t.user_id=%s AND to_char(t.trip_date,'YYYY-MM')=%s AND t.ended_at IS NOT NULL"" ORDER BY trip_date", (u["id"], period)).fetchall()
+
+
+@app.post("/api/claims")
+@app.put("/api/claims/{cid}")
+async def claim_save(request: Request, cid: int = None, u=Depends(user), c=Depends(db)):
+    b = await request.json()
+    ft = b.get("form_type") if b.get("form_type") in ("conveyance", "outstation", "misc") else "conveyance"
+    lines, total, flags = claim_calc(c, ft, b.get("lines"))
+    submit = bool(b.get("submit"))
+    if submit and not lines:
+        raise HTTPException(400, "Add at least one line with an amount / km")
+    with c.transaction():
+        if cid:
+            x = c.execute("SELECT * FROM expense_claims WHERE id=%s FOR UPDATE", (cid,)).fetchone()
+            if not x or x["user_id"] != u["id"]:
+                raise HTTPException(403, "Not your claim")
+            if x["status"] not in ("Draft", "Rejected"):
+                raise HTTPException(400, f"This claim is {x['status']} - it cannot be changed")
+            c.execute("UPDATE expense_claims SET form_type=%s, period=%s, lines=%s, total=%s, flags=%s WHERE id=%s",
+                      (ft, b.get("period"), json.dumps(lines, default=str), total, json.dumps(flags), cid))
+        else:
+            cid = c.execute("INSERT INTO expense_claims(ref_no,user_id,form_type,period,lines,total,flags) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                            (next_no(c, "EX"), u["id"], ft, b.get("period") or today_ist().strftime("%Y-%m"), json.dumps(lines, default=str),
+                             total, json.dumps(flags))).fetchone()["id"]
+        if submit:
+            ap = approver_for(c, u)
+            tok = secrets.token_urlsafe(18)
+            c.execute("UPDATE expense_claims SET status='Pending', approver_id=%s, submitted_at=now(), action_token=%s, review_note=NULL WHERE id=%s",
+                      (ap["id"], tok, cid))
+    x = c.execute(CL_Q + " WHERE x.id=%s", (cid,)).fetchone()
+    if submit:
+        ap = c.execute("SELECT name, mobile FROM users WHERE id=%s", (x["approver_id"],)).fetchone()
+        wa_template(ap["mobile"], settings(c).get("wa_tpl_claim_request"),
+                    {"name": ap["name"], "ref": x["ref_no"], "requester": u["name"], "form": ft.title(), "period": x["period"],
+                     "total": f"Rs {x['total']:,.2f}", "token": x["action_token"]})
+    return x
+
+
+def claim_act(c, cid, actor, decision, note=None, paid=None):
+    x = c.execute(CL_Q + " WHERE x.id=%s", (cid,)).fetchone()
+    if not x:
+        raise HTTPException(404, "Not found")
+    if decision in ("approve", "reject"):
+        if x["status"] != "Pending":
+            raise HTTPException(400, f"Already {x['status'].lower()}")
+        if decision == "reject" and not (note or "").strip():
+            raise HTTPException(400, "Give a reason for rejecting")
+        st = "Approved" if decision == "approve" else "Rejected"
+        c.execute("UPDATE expense_claims SET status=%s, approved_by=%s, approved_at=now(), review_note=%s, action_token=NULL WHERE id=%s",
+                  (st, actor["id"], note, cid))
+    else:   # paid
+        if x["status"] != "Approved":
+            raise HTTPException(400, "Only an approved claim can be marked paid")
+        st, pc = "Paid", None
+        if (paid or {}).get("from_petty_cash"):
+            pc = c.execute("INSERT INTO petty_cash(entry_date,given_to,account_head,expense,remarks,source,created_by) VALUES(%s,%s,%s,%s,%s,'claim',%s)"
+                           " RETURNING id", (today_ist(), (x["employee"] or "").upper(),
+                                             "CONVEYANCE" if x["form_type"] == "conveyance" else "TRAVELLING EXPENSES",
+                                             x["total"], f"Expense claim {x['ref_no']} ({x['period']})", actor["id"])).fetchone()["id"]
+        c.execute("UPDATE expense_claims SET status='Paid', paid_at=now(), paid_by=%s, paid_mode=%s, paid_ref=%s, petty_cash_id=%s WHERE id=%s",
+                  (actor["id"], "Petty cash" if pc else (paid or {}).get("mode"), (paid or {}).get("reference"), pc, cid))
+    wa_template(x["employee_mobile"], settings(c).get("wa_tpl_claim_result"),
+                {"name": x["employee"], "ref": x["ref_no"], "status": st, "by": actor["name"], "total": f"Rs {x['total']:,.2f}",
+                 "note": note or "-"})
+    return st
+
+
+@app.post("/api/claims/{cid}/{decision}")
+async def claim_decide(cid: int, decision: str, request: Request, u=Depends(user), c=Depends(db)):
+    b = await request.json() if (await request.body()) else {}
+    x = c.execute("SELECT * FROM expense_claims WHERE id=%s", (cid,)).fetchone()
+    if not x:
+        raise HTTPException(404, "Not found")
+    if decision == "delete":
+        if x["user_id"] != u["id"] or x["status"] not in ("Draft", "Rejected"):
+            raise HTTPException(400, "Only your own draft / rejected claim can be deleted")
+        c.execute("DELETE FROM files WHERE owner_type='claim' AND owner_id=%s", (cid,))
+        c.execute("DELETE FROM expense_claims WHERE id=%s", (cid,))
+        return {"ok": True}
+    if decision == "paid":
+        need(u, "accounts")
+    elif decision in ("approve", "reject"):
+        if not can_act(u, x):
+            raise HTTPException(403, "This claim is with another approver")
+    else:
+        raise HTTPException(404, "Unknown action")
+    with c.transaction():
+        return {"status": claim_act(c, cid, u, decision, b.get("note"), b)}
+
+
+# ---- one-tap approve / reject links from WhatsApp (no login; the token is single-use)
+@app.get("/r/{kind}/{token}", response_class=HTMLResponse)
+def one_tap(kind: str, token: str, reason: str = "", c=Depends(db)):
+    ensure_schema(c)
+    tbl = {"ga": "gatepasses", "gr": "gatepasses", "ca": "expense_claims", "cr": "expense_claims"}.get(kind)
+    page = lambda t, m: HTMLResponse(f"<!doctype html><meta name=viewport content='width=device-width'><body style='font-family:system-ui;"
+                                     f"padding:32px;max-width:460px;margin:auto'><h2 style='color:#4C6F87'>Crayon Roofings</h2><h3>{html.escape(t)}</h3>"
+                                     f"<p>{m}</p></body>")
+    if not tbl or not token:
+        return page("Link not valid", "")
+    row = c.execute(f"SELECT * FROM {tbl} WHERE action_token=%s", (token,)).fetchone()
+    if not row:
+        return page("Already done", "This request was already approved or rejected, or the link is old.")
+    actor = c.execute("SELECT id, name FROM users WHERE id=%s", (row["approver_id"],)).fetchone()
+    reject = kind.endswith("r")
+    if reject and not reason.strip():
+        return page("Reason for rejecting", f"<form><input name=reason required style='width:100%;padding:10px;font-size:16px' "
+                                            f"placeholder='Reason'><p><button style='padding:10px 18px;font-size:16px'>Reject</button></p></form>")
+    with c.transaction():
+        if tbl == "gatepasses":
+            st = gatepass_act(c, row["id"], actor, "reject" if reject else "approve", reason)
+        else:
+            st = claim_act(c, row["id"], actor, "reject" if reject else "approve", reason or None)
+    return page(f"{row['ref_no']} {st.lower()}", "The requester has been informed. You can close this page.")
+
+
+@app.get("/print/pass/{gid}", response_class=HTMLResponse)
+def print_pass(gid: int, u=Depends(user), c=Depends(db)):
+    g = c.execute(GP_Q + " WHERE g.id=%s", (gid,)).fetchone()
+    if not g or (g["requester_id"] != u["id"] and not u["role_set"] & {"admin", "approver", "accounts"} and g["approver_id"] != u["id"]):
+        raise HTTPException(404, "Not found")
+    e = lambda v: html.escape(str(v if v is not None else "-"))
+    label = {"gatepass": "GATE PASS", "outpass": "OUTPASS", "late_arrival": "LATE ARRIVAL"}.get(g["type"], g["type"]).upper()
+    rows = [("Ref no", g["ref_no"]), ("Name", g["requester"]), ("Department", g["department"]), ("Date", g["req_date"]),
+            ("In-time" if g["type"] == "late_arrival" else "Out-time", g["out_time"]), ("Expected return", g["in_time"]),
+            ("On duty", "Yes" if g["on_duty"] else "No"), ("Purpose", g["purpose"]), ("Status", g["status"]),
+            ("Approved by", g["actioned_by_name"]), ("Approved at", g["actioned_at"] and g["actioned_at"].astimezone(IST).strftime("%d-%m-%Y %H:%M")),
+            ("Returned at", g["returned_at"] and g["returned_at"].astimezone(IST).strftime("%d-%m-%Y %H:%M"))]
+    trs = "".join(f"<tr><th>{e(k)}</th><td>{e(v)}</td></tr>" for k, v in rows if v not in (None, ""))
+    return (f"<!doctype html><title>{e(g['ref_no'])}</title><style>body{{font-family:Arial;margin:24px}}.c{{border:2px solid #15181B;max-width:520px;padding:18px}}"
+            f"h2{{margin:0;color:#4C6F87}}table{{width:100%;border-collapse:collapse;margin-top:12px}}th,td{{border:1px solid #A5A7A9;padding:7px;text-align:left}}"
+            f"th{{width:38%;background:#f2f4f6}}.s{{font-size:22px;font-weight:bold;margin-top:6px}}</style><div class=c><h2>CRAYON ROOFINGS &amp; STRUCTURES</h2>"
+            f"<div class=s>{label}</div><table>{trs}</table></div><script>print()</script>")
+
+
 # ================================================================ PETTY CASH
 PC_F = ["entry_date", "given_to", "account_head", "receipt", "expense", "remarks"]
 
@@ -2160,8 +2529,13 @@ MAX_FILE = 4_000_000
 
 @app.post("/api/files")
 async def upload_file(request: Request, owner_type: str, owner_id: int, name: str = "file", u=Depends(user), c=Depends(db)):
-    need(u, "sales", "production", "dispatch", "purchase")
-    if owner_type not in ("coil", "job_card", "order", "customer"):
+    if owner_type == "claim":   # any staff member attaches bills to their own claim
+        x = c.execute("SELECT user_id, status FROM expense_claims WHERE id=%s", (owner_id,)).fetchone()
+        if not x or (x["user_id"] != u["id"] and "admin" not in u["role_set"]):
+            raise HTTPException(403, "Not your claim")
+    else:
+        need(u, "sales", "production", "dispatch", "purchase")
+    if owner_type not in ("coil", "job_card", "order", "customer", "claim"):
         raise HTTPException(400, "Bad owner")
     data = await request.body()
     if not data:

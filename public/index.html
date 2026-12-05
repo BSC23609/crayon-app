@@ -90,7 +90,7 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 <div class="mod open pur" id="m_pur"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Purchase</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="pdash">Purchase Dashboard</a><a data-v="pcoils">JSW Purchases</a><a data-v="pcn">Credit Notes</a><a data-v="pprice">JSW Price List</a><a data-v="pjw">Job-work Coils</a><a data-v="coils">Coil Stock</a></div></div>
 <div class="mod open" id="m_req"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Requests</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="petty" class="acc">Petty Cash</a></div></div>
+<div class="mitems"><a data-v="myreq">My Requests</a><a data-v="appr">Approvals <span id="apprn" class="pill" style="display:none"></span></a><a data-v="cpay" class="acc">Claim Payments</a><a data-v="gpout" class="adm2">Gate Pass Register</a><a data-v="petty" class="acc">Petty Cash</a></div></div>
 <div class="mod adm" id="m_admin"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Admin</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="users">Users</a><a data-v="masters">Masters</a><a data-v="importer">Import Data</a><a data-v="set">Settings</a></div></div>
 <div class="foot"><span id="who"></span><br><a style="padding:4px 0" onclick="chgPw()">Change password</a><a style="padding:4px 0" onclick="logout()">Log out</a><span id="build"></span></div></nav>
@@ -129,14 +129,14 @@ async function fpReset(){if($('#fpw').value!==$('#fpw2').value)return toast('Pas
 async function logout(){await post('/api/logout');showLogin()}
 async function boot(){try{ME=await api('/api/me')}catch(e){return showLogin()}
  $('#login').style.display='none';$('#app').style.display='block';$('#who').textContent=ME.name+' ('+ME.roles.join(', ')+')';$('#build').textContent=' · build '+ME.build;
- document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');document.querySelectorAll('.acc').forEach(a=>a.style.display=has('accounts')?'block':'none');document.querySelectorAll('.pur').forEach(a=>a.style.display=has('purchase','accounts','production')?'block':'none');
+ document.querySelectorAll('.adm').forEach(a=>a.style.display=has('admin')?'block':'none');document.querySelectorAll('.acc').forEach(a=>a.style.display=has('accounts')?'block':'none');document.querySelectorAll('.adm2').forEach(a=>a.style.display=has('admin','approver','accounts')?'block':'none');api('/api/requests/meta').then(m=>{const n=(+m.pending.gp)+(+m.pending.cl);const e=$('#apprn');if(e&&n){e.textContent=n;e.style.display='inline-block'}}).catch(()=>{});document.querySelectorAll('.pur').forEach(a=>a.style.display=has('purchase','accounts','production')?'block':'none');
  await loadMasters();route();trkInit()}
 let LISTS={};async function loadMasters(){[CUST,PROD,SET,LISTS]=await Promise.all([api('/api/customers'),api('/api/products'),api('/api/settings'),api('/api/lists')]);USERS=await api('/api/users')}
 document.querySelectorAll('.side a[data-v]').forEach(a=>a.onclick=()=>{location.hash=a.dataset.v});
 window.onhashchange=route;
 function route(){const v=(location.hash.slice(1)||'dash').split('/')[0];document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.v===v));
  const on=document.querySelector('.side a.on');if(on)on.closest('.mod').classList.add('open');
- ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups,pdash,pcoils,pcn,pprice,pjw}[v]||dash)()}
+ ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups,pdash,pcoils,pcn,pprice,pjw,myreq,appr,cpay,gpout}[v]||dash)()}
 
 /* ---------- generic form modal ---------- */
 function field(f,val){const v=val??f.def??'';
@@ -809,15 +809,79 @@ async function pjw(){const rows=await api('/api/purchase/jobwork');const tot=row
  bindRows(rows,r=>pjwForm(r))}
 function pjwForm(r){form(r?'Job-work coil '+(r.batch_no||''):'Customer coil received',[{k:'received_on',l:'Received on',type:'date',def:today()},{k:'party',l:'Received from',req:1},{k:'dc_ref',l:'Their DC ref'},{k:'vehicle_no',l:'Vehicle'},{k:'description',l:'Material',wide:1},{k:'colour',l:'Colour'},{k:'batch_no',l:'Batch / coil no'},{k:'qty_mt',l:'Qty (MT)',type:'number'},{k:'meters',l:'Meters',type:'number'},{k:'despatch_date',l:'Despatched on'},{k:'despatch_ref',l:'Despatch DC / DO'},{k:'crs_invoice',l:'CRS invoice'},{k:'remarks',l:'Remarks',wide:1}],r,
  async b=>{r?await put('/api/purchase/jobwork/'+r.id,b):await post('/api/purchase/jobwork',b);closeM();toast('Saved');pjw()})}
+/* ---------- REQUESTS: gate pass + expense claims ---------- */
+const GPT={gatepass:'Gate pass',outpass:'Outpass',late_arrival:'Late arrival'},CLT={conveyance:'Local conveyance',outstation:'Outstation travel',misc:'Other expenses'};
+const nowHM=()=>{const d=new Date();return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')};
+const stp=s=>`<span class="pill ${{Approved:'green',Paid:'green',Rejected:'red',Pending:'amber'}[s]||''}">${esc(s)}</span>`;
+async function myreq(tab){tab=tab||window._rqt||'gp';window._rqt=tab;const m=await api('/api/requests/meta');window._RQM=m;
+ const tb=(k,l)=>`<button class="btn ${tab===k?'':'ghost'}" onclick="myreq('${k}')">${l}</button>`;
+ let body='';
+ if(tab==='gp'){const rows=await api('/api/gatepass?scope=mine');
+  body=`<div class="bar"><span class="mut">Approver: <b>${esc(m.approver||'-')}</b></span><span class="sp"></span><button class="btn" onclick="gpForm()">+ New gate pass / outpass</button></div>
+  ${table([{l:'Ref',k:'ref_no'},{l:'Type',f:r=>GPT[r.type]+(r.on_duty?' <span class="mut">(on duty)</span>':'')},{l:'Date',k:'req_date'},{l:'Time',f:r=>esc(r.out_time||'')+(r.in_time?' - '+esc(r.in_time):'')},{l:'Purpose',k:'purpose'},{l:'Approver',k:'approver'},{l:'Status',f:r=>stp(r.status)+(r.reject_reason?'<br><span class="mut">'+esc(r.reject_reason)+'</span>':'')+(r.returned_at?'<br><span class="mut">Back '+new Date(r.returned_at).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'})+'</span>':'')},
+   {l:'',f:r=>(r.status==='Approved'?`<a class="btn sm ghost" target="_blank" href="/print/pass/${r.id}">Print</a> `:'')+(r.status==='Approved'&&r.type==='gatepass'&&!r.returned_at?`<button class="btn sm" onclick="gpDo(${r.id},'return')">I'm back</button>`:'')+(r.status==='Pending'?`<button class="btn sm ghost" onclick="gpDo(${r.id},'cancel')">Cancel</button>`:'')}],rows)}`}
+ else{const rows=await api('/api/claims?scope=mine');
+  body=`<div class="bar"><span class="mut">Bike Rs ${esc(m.rate_bike)}/km · Car Rs ${esc(m.rate_car)}/km · Food Rs ${esc(m.food_limit_day)}/day · Stay Rs ${esc(m.accom_limit_day)}/day · Approver: <b>${esc(m.approver||'-')}</b></span><span class="sp"></span><button class="btn" onclick="clForm()">+ New expense claim</button></div>
+  ${table([{l:'Ref',k:'ref_no'},{l:'Type',f:r=>CLT[r.form_type]},{l:'Month',k:'period'},{l:'Lines',r:1,f:r=>(r.lines||[]).length},{l:'Amount (Rs)',r:1,f:r=>inr(r.total)},{l:'Approver',k:'approver'},{l:'Status',f:r=>stp(r.status)+(r.review_note?'<br><span class="mut">'+esc(r.review_note)+'</span>':'')+(r.paid_mode?'<br><span class="mut">'+esc(r.paid_mode)+'</span>':'')}],rows,1)}`;
+  setTimeout(()=>bindRows(rows,r=>clForm(r)),0)}
+ $('#view').innerHTML=`<h2>My Requests</h2><div class="bar">${tb('gp','Gate pass / Outpass')}${tb('cl','Expense claims')}</div>${body}`;
+ if(tab==='cl'){}}
+function gpForm(){form('New request',[{k:'type',l:'Type',type:'select',opts:[['gatepass','Gate pass (short trip, comes back)'],['outpass','Outpass (leaving for the day)'],['late_arrival','Late arrival']]},{k:'on_duty',l:'On company duty',type:'check',def:false},{k:'req_date',l:'Date',type:'date',def:today()},{k:'out_time',l:'Out-time (late arrival: in-time)',type:'time',def:nowHM()},{k:'in_time',l:'Expected return (gate pass)',type:'time'},{k:'purpose',l:'Purpose',type:'area',wide:1}],null,
+ async b=>{const r=await post('/api/gatepass',b);closeM();toast(r.ref_no+' sent to '+r.approver);myreq('gp')})}
+async function gpDo(id,a){if(a==='cancel'&&!confirm('Cancel this request?'))return;await post(`/api/gatepass/${id}/${a}`,{});toast(a==='return'?'Marked back':'Cancelled');route()}
+function clLineRow(ft,l={}){const i=Math.random().toString(36).slice(2,7);
+ return ft==='conveyance'?`<tr data-i="${i}"><td><input type="date" class="cd" value="${esc(l.date||today())}"></td><td><input class="cp" value="${esc(l.route||l.places||'')}" placeholder="From > to / customers"></td><td><select class="cv"><option value="bike" ${l.vehicle!=='car'?'selected':''}>Bike</option><option value="car" ${l.vehicle==='car'?'selected':''}>Car</option></select></td><td><input type="number" step="any" class="ck" value="${esc(l.km||'')}" style="width:80px"></td><td><button class="btn sm ghost" onclick="this.closest('tr').remove()">x</button></td></tr>`
+ :`<tr data-i="${i}"><td><input type="date" class="cd" value="${esc(l.date||today())}"></td><td><select class="ch">${['Food','Accommodation','Travel fare','Local travel','Material / purchase','Other'].map(h=>`<option ${h===l.head?'selected':''}>${h}</option>`).join('')}</select></td><td><input class="cp" value="${esc(l.description||'')}" placeholder="Details / bill no"></td><td><input type="number" step="any" class="ca" value="${esc(l.amount||'')}" style="width:90px"></td><td><button class="btn sm ghost" onclick="this.closest('tr').remove()">x</button></td></tr>`}
+function clForm(r){const ed=!r||['Draft','Rejected'].includes(r.status);const ft=r?r.form_type:(window._clft||'conveyance');
+ const head=ft==='conveyance'?'<th>Date</th><th>Route / places</th><th>Vehicle</th><th>Km</th><th></th>':'<th>Date</th><th>Head</th><th>Details</th><th>Amount (Rs)</th><th></th>';
+ $('#mbody').innerHTML=`<h3>${r?esc(r.ref_no)+' '+stp(r.status):'New expense claim'}</h3>
+ <div class="grid"><div><label>Claim type</label><select id="clft" ${r?'disabled':''} onchange="window._clft=this.value;clForm()">${Object.entries(CLT).map(([k,v])=>`<option value="${k}" ${k===ft?'selected':''}>${v}</option>`).join('')}</select></div>
+ <div><label>Month</label><input type="month" id="clp" value="${esc(r?r.period:today().slice(0,7))}" ${ed?'':'disabled'}></div></div>
+ ${r&&r.flags&&r.flags.length?`<div class="warn">${r.flags.map(esc).join('<br>')}</div>`:''}
+ <div class="sec"><table class="tbl"><thead><tr>${head}</tr></thead><tbody id="cll">${(r?r.lines:[]).map(l=>clLineRow(ft,l)).join('')||clLineRow(ft)}</tbody></table>
+ ${ed?`<button class="btn sm ghost" onclick="$('#cll').insertAdjacentHTML('beforeend',clLineRow('${ft}'))">+ Line</button> ${ft==='conveyance'?'<button class="btn sm ghost" onclick="clGps()">Fill from my GPS trips</button>':''}`:''}</div>
+ ${r&&!ed?`<p class="mut">Total Rs ${inr(r.total)}${r.approved_by_name?' · '+esc(r.status)+' by '+esc(r.approved_by_name):''}${r.paid_by_name?' · paid by '+esc(r.paid_by_name):''}</p>`:''}
+ <div class="sec"><h4>Bills / photos</h4><div id="clfiles" class="mut">${r?'Loading...':'Save the claim first, then attach bills.'}</div>${r&&ed?fileUpBtn('claim',r.id,'clFiles('+r.id+')'):''}</div>
+ <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>${r&&ed?`<button class="btn ghost" onclick="clDel(${r.id})">Delete</button>`:''}${ed?'<button class="btn ghost" onclick="clSave(0)">Save draft</button><button class="btn" onclick="clSave(1)">Submit for approval</button>':''}</div>`;
+ openM();window._clr=r;if(r)clFiles(r.id)}
+async function clFiles(id){const fs=await api(`/api/files?owner_type=claim&owner_id=${id}`);const e=$('#clfiles');if(e)e.innerHTML=fileList(fs)}
+function clLines(ft){return[...document.querySelectorAll('#cll tr')].map(t=>ft==='conveyance'?{date:t.querySelector('.cd').value,route:t.querySelector('.cp').value,vehicle:t.querySelector('.cv').value,km:t.querySelector('.ck').value}:{date:t.querySelector('.cd').value,head:t.querySelector('.ch').value,description:t.querySelector('.cp').value,amount:t.querySelector('.ca').value})}
+async function clSave(submit){const r=window._clr,ft=$('#clft').value;const b={form_type:ft,period:$('#clp').value,lines:clLines(ft),submit:!!submit};
+ const x=r?await put('/api/claims/'+r.id,b):await post('/api/claims',b);toast(submit?x.ref_no+' sent to '+x.approver:'Saved - Rs '+inr(x.total));if(submit)closeM();else clForm(x);myreq('cl')}
+async function clGps(){const p=$('#clp').value;const t=await api('/api/claims/gps-trips?period='+p);if(!t.length)return toast('No tracked trips in this month',1);
+ const have=new Set(clLines('conveyance').map(l=>l.date+'|'+l.km));$('#cll').querySelectorAll('tr').forEach(tr=>{if(!+tr.querySelector('.ck').value)tr.remove()});
+ t.forEach(x=>{if(!have.has(x.date+'|'+x.km))$('#cll').insertAdjacentHTML('beforeend',clLineRow('conveyance',{date:x.date,places:x.places||'Field visits',km:x.km,vehicle:x.vehicle==='car'?'car':'bike'}))});toast(t.length+' trip(s) added')}
+async function clDel(id){if(!confirm('Delete this claim?'))return;await post(`/api/claims/${id}/delete`,{});closeM();myreq('cl')}
+async function appr(){const [g,cl]=await Promise.all([api('/api/gatepass?scope=approvals'),api('/api/claims?scope=approvals')]);
+ $('#view').innerHTML=`<h2>Approvals</h2><div class="sec"><h4>Gate pass / Outpass</h4>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'requester'},{l:'Type',f:r=>GPT[r.type]+(r.on_duty?' (duty)':'')},{l:'Date',k:'req_date'},{l:'Time',f:r=>esc(r.out_time||'')+(r.in_time?' - '+esc(r.in_time):'')},{l:'Purpose',k:'purpose'},{l:'Status',f:r=>stp(r.status)},
+  {l:'',f:r=>r.status==='Pending'?`<button class="btn sm red" onclick="gpDecide(${r.id},'reject')">Reject</button> <button class="btn sm" onclick="gpDecide(${r.id},'approve')">Approve</button>`:''}],g)}</div>
+ <div class="sec"><h4>Expense claims</h4>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'employee'},{l:'Type',f:r=>CLT[r.form_type]},{l:'Month',k:'period'},{l:'Amount (Rs)',r:1,f:r=>inr(r.total)},{l:'Alerts',f:r=>(r.flags||[]).length?'<span class="pill amber">'+r.flags.length+' over limit</span>':''},{l:'Status',f:r=>stp(r.status)}],cl,1)}</div>`;
+ bindRowsIn('#view .sec:last-child',cl,r=>clReview(r))}
+async function gpDecide(id,d){let reason=null;if(d==='reject'){reason=prompt('Reason for rejecting');if(!reason)return}await post(`/api/gatepass/${id}/${d}`,{reason});toast(d==='approve'?'Approved':'Rejected');appr()}
+function clReview(r){const conv=r.form_type==='conveyance';
+ $('#mbody').innerHTML=`<h3>${esc(r.ref_no)} · ${esc(r.employee)} ${stp(r.status)}</h3><div class="mut">${CLT[r.form_type]} · ${esc(r.period)} · Total Rs ${inr(r.total)}</div>${(r.flags||[]).length?`<div class="warn">${r.flags.map(esc).join('<br>')}</div>`:''}
+ ${table(conv?[{l:'Date',k:'date'},{l:'Route',k:'route'},{l:'Vehicle',k:'vehicle'},{l:'Km',r:1,f:x=>n3(x.km)},{l:'Rate',r:1,f:x=>inr(x.rate)},{l:'Amount',r:1,f:x=>inr(x.amount)}]:[{l:'Date',k:'date'},{l:'Head',k:'head'},{l:'Details',k:'description'},{l:'Amount',r:1,f:x=>inr(x.amount)}],r.lines||[])}
+ <div class="sec"><h4>Bills</h4><div id="clfiles" class="mut">Loading...</div></div>
+ <div class="mfoot"><button class="btn ghost" onclick="closeM()">Close</button>${r.status==='Pending'?`<button class="btn red" onclick="clDecide(${r.id},'reject')">Reject</button><button class="btn" onclick="clDecide(${r.id},'approve')">Approve</button>`:''}
+ ${r.status==='Approved'&&has('accounts')?`<button class="btn" onclick="clPay(${r.id})">Mark paid</button>`:''}</div>`;openM();clFiles(r.id)}
+async function clDecide(id,d){let note=null;if(d==='reject'){note=prompt('Reason for rejecting');if(!note)return}await post(`/api/claims/${id}/${d}`,{note});closeM();toast(d==='approve'?'Approved':'Rejected');route()}
+function clPay(id){form('Mark claim paid',[{k:'from_petty_cash',l:'Paid from petty cash (adds the petty cash entry)',type:'check',def:false},{k:'mode',l:'Else paid by',type:'select',opts:['Bank transfer / NEFT','UPI','Cash','Cheque']},{k:'reference',l:'UTR / reference'}],null,
+ async b=>{await post(`/api/claims/${id}/paid`,b);closeM();toast('Marked paid');route()})}
+async function cpay(){const rows=await api('/api/claims?scope=payments');
+ $('#view').innerHTML=`<h2>Claim Payments</h2><p class="mut">Approved claims waiting for payment, then paid ones.</p>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'employee'},{l:'Type',f:r=>CLT[r.form_type]},{l:'Month',k:'period'},{l:'Amount (Rs)',r:1,f:r=>inr(r.total)},{l:'Approved by',k:'approved_by_name'},{l:'Status',f:r=>stp(r.status)+(r.paid_mode?' <span class="mut">'+esc(r.paid_mode)+'</span>':'')}],rows,1)}`;
+ bindRows(rows,r=>clReview(r))}
+async function gpout(){const [out,all]=await Promise.all([api('/api/gatepass?scope=out'),api('/api/gatepass?scope=all')]);
+ $('#view').innerHTML=`<h2>Gate Pass Register</h2><div class="sec"><h4>Out right now (gate pass, not back)</h4>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'requester'},{l:'Out',k:'out_time'},{l:'Expected back',f:r=>{const late=r.in_time&&r.in_time<nowHM();return esc(r.in_time||'')+(late?' <span class="pill red">late</span>':'')}},{l:'Purpose',k:'purpose'},{l:'',f:r=>`<button class="btn sm" onclick="gpDo(${r.id},'return')">Mark back</button>`}],out)}</div>
+ <div class="sec"><h4>All requests</h4>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'requester'},{l:'Dept',k:'department'},{l:'Type',f:r=>GPT[r.type]},{l:'Date',k:'req_date'},{l:'Time',f:r=>esc(r.out_time||'')+(r.in_time?' - '+esc(r.in_time):'')},{l:'Approver',k:'approver'},{l:'Status',f:r=>stp(r.status)},{l:'Back at',f:r=>r.returned_at?new Date(r.returned_at).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'}):''}],all)}</div>`}
 /* ---------- users & settings ---------- */
 const ROLES='admin, sales, approver, production, purchase, dispatch, accounts';
 async function users(){USERS=await api('/api/users');
  $('#view').innerHTML=`<h2>Users</h2><div class="bar"><span class="mut">Roles: ${ROLES} (comma separated, a user can have more than one)</span><span class="sp"></span><button class="btn" onclick="userForm()">+ New user</button></div>
- ${table([{l:'Name',k:'name'},{l:'Email',k:'email'},{l:'Mobile',k:'mobile'},{l:'Roles',k:'roles'},{l:'Active',f:r=>r.active?'Yes':'No'},{l:'',f:r=>`<button class="btn sm ghost" onclick="event.stopPropagation();trackSetup(${r.id})">Tracking setup</button>`}],USERS,1)}`;bindRows(USERS,r=>userForm(r))}
-function userForm(r){form(r?r.name:'New user',[{k:'name',l:'Name'},{k:'email',l:'Email (login)'},{k:'mobile',l:'Mobile'},{k:'roles',l:'Roles',def:'sales'},{k:'active',l:'Active',type:'check'},{k:'password',l:r?'New password (blank = keep)':'Password',type:'password'}],r,
+ ${table([{l:'Name',k:'name'},{l:'Email',k:'email'},{l:'Mobile',k:'mobile'},{l:'Roles',k:'roles'},{l:'Department',k:'department'},{l:'Reports to',k:'manager'},{l:'Active',f:r=>r.active?'Yes':'No'},{l:'',f:r=>`<button class="btn sm ghost" onclick="event.stopPropagation();trackSetup(${r.id})">Tracking setup</button>`}],USERS,1)}`;bindRows(USERS,r=>userForm(r))}
+function userForm(r){form(r?r.name:'New user',[{k:'name',l:'Name'},{k:'email',l:'Email (login)'},{k:'mobile',l:'Mobile'},{k:'roles',l:'Roles',def:'sales'},{k:'emp_no',l:'Employee no'},{k:'department',l:'Department'},{k:'designation',l:'Designation'},{k:'manager_id',l:'Reports to (approves gate pass / claims)',type:'select',opts:[['','-'],...USERS.filter(x=>!r||x.id!==r.id).map(x=>[x.id,x.name])]},{k:'active',l:'Active',type:'check'},{k:'password',l:r?'New password (blank = keep)':'Password',type:'password'}],r,
  async b=>{if(!b.password)delete b.password;r?await put('/api/users/'+r.id,b):await post('/api/users',b);closeM();toast('Saved');users()})}
 async function set(){SET=await api('/api/settings');const F=[{k:'company_name',l:'Company name'},{k:'company_gstin',l:'Company GSTIN'},{k:'company_phone',l:'Phone'},{k:'company_email',l:'Email'},
- {k:'max_discount_pct',l:'Max discount % without approval',type:'number'},{k:'quote_validity_days',l:'Quote validity (days)',type:'number'},{k:'company_address',l:'Address (prints on quote and DC)',type:'area',wide:1},{k:'quote_terms',l:'Default quotation terms',type:'area',wide:1}];
+ {k:'max_discount_pct',l:'Max discount % without approval',type:'number'},{k:'quote_validity_days',l:'Quote validity (days)',type:'number'},{k:'rate_bike',l:'Conveyance rate - bike (Rs/km)',type:'number'},{k:'rate_car',l:'Conveyance rate - car (Rs/km)',type:'number'},{k:'food_limit_day',l:'Food limit per day (Rs)',type:'number'},{k:'accom_limit_day',l:'Accommodation limit per day (Rs)',type:'number'},{k:'gatepass_max_hours',l:'Gate pass max hours',type:'number'},{k:'requests_fallback_approver',l:'Approver when no reporting manager (user id)'},{k:'company_address',l:'Address (prints on quote and DC)',type:'area',wide:1},{k:'quote_terms',l:'Default quotation terms',type:'area',wide:1}];
  $('#view').innerHTML=`<h2>Settings</h2><div class="card"><div class="grid">${F.map(f=>`<div style="${f.wide?'grid-column:1/-1':''}"><label>${f.l}</label>${field(f,SET[f.k])}</div>`).join('')}</div><div class="mfoot"><button class="btn" id="sset">Save settings</button></div></div>`;
  $('#sset').onclick=async()=>{const b={};F.forEach(f=>b[f.k]=$('#f_'+f.k).value);SET=await put('/api/settings',b);toast('Settings saved')}}
 function chgPw(){form('Change password',[{k:'old',l:'Current password',type:'password'},{k:'new',l:'New password',type:'password'}],null,async b=>{await post('/api/me/password',b);closeM();toast('Password changed')})}
