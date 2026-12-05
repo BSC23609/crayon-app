@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from fastapi import FastAPI, Request, HTTPException, Depends, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
-BUILD = "C25"
+BUILD = "C26"
 DB_URL = os.environ.get("DATABASE_URL", "")
 SECRET = os.environ.get("SECRET_KEY", "change-me-in-vercel")
 COOKIE = "crs_session"
@@ -201,6 +201,12 @@ CREATE TABLE IF NOT EXISTS expense_claims (id SERIAL PRIMARY KEY, ref_no TEXT UN
   review_note TEXT, flags JSONB, paid_at TIMESTAMPTZ, paid_by INT REFERENCES users(id), paid_mode TEXT, paid_ref TEXT,
   petty_cash_id INT, action_token TEXT, submitted_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS claims_user ON expense_claims(user_id);
+CREATE TABLE IF NOT EXISTS lead_events (id SERIAL PRIMARY KEY, channel TEXT, ext_id TEXT UNIQUE, phone TEXT, name TEXT, text TEXT,
+  result TEXT, lead_id INT, payload JSONB, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS wa_contacts (phone TEXT PRIMARY KEY, name TEXT, status TEXT NOT NULL DEFAULT 'pending', how TEXT, note TEXT,
+  conv TEXT, lead_id INT, decided_at TIMESTAMPTZ, last_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS channel TEXT;
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS last_inbound_at TIMESTAMPTZ;
 """
 
 DEFAULT_SETTINGS = {
@@ -215,6 +221,16 @@ DEFAULT_SETTINGS = {
     "gatepass_max_hours": "4", "requests_fallback_approver": "",
     "wa_tpl_gatepass_request": "crayon_gatepass_request", "wa_tpl_gatepass_result": "crayon_gatepass_result",
     "wa_tpl_claim_request": "crayon_claim_request", "wa_tpl_claim_result": "crayon_claim_result",
+    "wa_tpl_lead_assigned": "crayon_lead_assigned", "wa_tpl_followup": "crayon_followup_reminder",
+    "lead_owner_id": "", "lead_capture": "on", "web_origins": "https://crayonroofings.com, https://www.crayonroofings.com",
+    "lead_words_crayon": "roofing, roof, roof sheet, roofing sheet, colour coated, color coated, profile sheet, crimp, polycarbonate, screw, "
+                         "screws, self drilling, sds, electrode, electrodes, welding rod, grinding wheel, cutting wheel, turbo ventilator, "
+                         "ventilator, air vent, purlin, purlins, agrico, colouron, pragati, radiance, silveron, deck sheet, decking, gutter, "
+                         "ridge, flashing, crayon",
+    "lead_words_other": "tmt, rebar, fe500, fe550, saria, binding wire, hr plate, ms plate, chequered, ismb, ismc, beam, beams, channel, angle, "
+                        "joist, structural, hr coil, cr coil, crca, pipe, pipes, sail, peb, pre engineered, pre-engineered, steel building, "
+                        "warehouse, factory shed, industrial shed, godown, mezzanine, turnkey, metfraa, bharat steel",
+    "lead_ignore_words": "job, vacancy, resume, cv, salary, internship",
     "quote_terms": "1. Prices are ex-works unless freight is shown.\n2. GST as applicable.\n3. 100% payment before dispatch unless credit is approved.\n4. Lengths are cut to order; cut sheets are not returnable.\n5. Quote valid till the date shown.",
 }
 
@@ -2400,6 +2416,234 @@ def print_pass(gid: int, u=Depends(user), c=Depends(db)):
             f"<div class=s>{label}</div><table>{trs}</table></div><script>print()</script>")
 
 
+# ================================================================ CRM: inbound leads (WATI WhatsApp + website) -> owner (Mohana)
+def hook_token(c):
+    t = settings(c).get("hook_token")
+    if not t:
+        t = secrets.token_urlsafe(16)
+        c.execute("INSERT INTO settings(key,val) VALUES('hook_token',%s) ON CONFLICT(key) DO NOTHING", (t,))
+        t = settings(c).get("hook_token")
+    return t
+
+
+def words_of(s, key):
+    return sorted({w.strip().lower() for w in (s.get(key) or "").split(",") if w.strip()}, key=len, reverse=True)
+
+
+def sort_text(s, text):
+    """'crayon' | 'other' | 'mixed' | None from keywords (longer phrases first, so 'welding rod' is not also 'rod')."""
+    t = " " + re.sub(r"[^a-z0-9+ ]", " ", (text or "").lower()) + " "
+    hits = {}
+    for key in ("lead_words_crayon", "lead_words_other"):
+        for w in words_of(s, key):
+            if f" {w} " in t:
+                hits.setdefault(key, []).append(w)
+                t = t.replace(f" {w} ", " ")
+    if "lead_words_crayon" in hits and "lead_words_other" in hits:
+        return "mixed", hits
+    return ("crayon" if "lead_words_crayon" in hits else "other" if hits else None), hits
+
+
+def ai_sort(text):
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key or not (text or "").strip():
+        return None
+    body = json.dumps({"model": os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5"), "max_tokens": 60, "messages": [{"role": "user", "content":
+        "One WhatsApp number serves three companies. crayon = Crayon Roofings (metal roofing sheets, colour coated sheets, purlins, "
+        "self-drilling screws, welding electrodes, grinding wheels, ventilators). other = Bharat Steel (TMT, plates, beams, coils, pipes) or "
+        "Metfraa (pre-engineered buildings, sheds). not_lead = job seekers, spam, greetings only. Reply with one word: crayon, other, "
+        f"not_lead or unclear.\n\nMessages:\n{text[:1500]}"}]}).encode()
+    try:
+        req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, method="POST",
+                                     headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            out = json.loads(r.read())["content"][0]["text"].strip().lower()
+        return next((w for w in ("crayon", "not_lead", "other", "unclear") if w in out), None)
+    except Exception as e:
+        print("AI sort failed", e)
+        return None
+
+
+def lead_owner(c):
+    v = settings(c).get("lead_owner_id")
+    if str(v or "").isdigit():
+        r = c.execute("SELECT id,name,mobile FROM users WHERE id=%s AND active", (int(v),)).fetchone()
+        if r:
+            return r
+    return c.execute("SELECT id,name,mobile FROM users WHERE active AND roles LIKE '%%sales%%' ORDER BY id LIMIT 1").fetchone()
+
+
+def inbound_lead(c, x):
+    """x: channel, source, name, company, phone, email, city, text, product. New lead (or note on the existing one) for the owner."""
+    s = settings(c)
+    phone10 = re.sub(r"\D", "", x.get("phone") or "")[-10:]
+    old = c.execute("SELECT id, owner_id, company FROM leads WHERE right(regexp_replace(coalesce(mobile,''),'\\D','','g'),10)=%s AND %s<>''"
+                    " ORDER BY id DESC LIMIT 1", (phone10, phone10)).fetchone() if phone10 else None
+    stamp = dt.datetime.now(IST).strftime("%d-%m %H:%M")
+    if old:
+        c.execute("UPDATE leads SET remarks=left(concat_ws(E'\\n', remarks, %s::text), 4000), last_inbound_at=now(), updated_at=now(),"
+                  " status=CASE WHEN status IN ('Lost') THEN 'New' ELSE status END WHERE id=%s",
+                  (f"[{stamp} {x['channel']}] {(x.get('text') or '').strip()[:600]}", old["id"]))
+        return old["id"], False
+    own = lead_owner(c)
+    lid = c.execute("INSERT INTO leads(lead_no,company,contact_person,mobile,email,city,source,channel,requirement,products,status,priority,owner_id,"
+                    "next_follow_up,remarks,last_inbound_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'New','Hot',%s,CURRENT_DATE,%s,now()) RETURNING id",
+                    (next_no(c, "LD"), (x.get("company") or x.get("name") or ("WhatsApp +" + (x.get("phone") or "")))[:200],
+                     (x.get("name") or "")[:120] or None, x.get("phone"), x.get("email"), x.get("city"), x["source"], x["channel"],
+                     (x.get("text") or "")[:1000] or None, x.get("product"), own and own["id"],
+                     f"[{stamp} {x['channel']}] {(x.get('text') or '').strip()[:1500]}")).fetchone()["id"]
+    if own:
+        wa_template(own["mobile"], s.get("wa_tpl_lead_assigned"),
+                    {"name": own["name"].split()[0], "lead": (x.get("company") or x.get("name") or "-") + (f" ({x['product']})" if x.get("product") else ""),
+                     "phone": x.get("phone") or "-", "message": (x.get("text") or "-").replace("\n", " ")[:300], "source": x["source"]})
+    return lid, True
+
+
+@app.api_route("/hook/wati", methods=["GET", "POST"])
+async def hook_wati(request: Request, t: str = "", c=Depends(db)):
+    ensure_schema(c)
+    if not t or not hmac.compare_digest(t, hook_token(c)):
+        raise HTTPException(401, "bad token")
+    if request.method == "GET":
+        return {"ok": True, "note": "WATI webhook address is correct. Add it in WATI > Webhooks, event: Message Received."}
+    try:
+        p = await request.json()
+    except Exception:
+        raise HTTPException(400, "bad json")
+    s = settings(c)
+    ev = str(p.get("eventType") or "")
+    if ev not in ("message", "newContactMessageReceived") or p.get("owner") in (True, "true"):
+        return {"result": "ignored"}
+    phone = re.sub(r"\D", "", str(p.get("waId") or ""))
+    if not phone:
+        return {"result": "ignored (no number)"}
+    name = (p.get("senderName") or "").strip()[:120]
+    text = (p.get("text") or (p.get("listReply") or {}).get("title") or (p.get("buttonReply") or {}).get("text")
+            or (f"[{p.get('type')}]" if p.get("type") not in (None, "text") else "") or "").strip()[:2000]
+    ext = str(p.get("whatsappMessageId") or p.get("id") or f"{phone}-{p.get('timestamp')}")
+    with c.transaction():
+        if not c.execute("INSERT INTO lead_events(channel,ext_id,phone,name,text,payload) VALUES('wati',%s,%s,%s,%s,%s) ON CONFLICT(ext_id) DO NOTHING"
+                         " RETURNING id", (ext, phone, name or None, text or None, json.dumps(p)[:20000])).fetchone():
+            return {"result": "duplicate"}
+        if s.get("lead_capture") == "off":
+            return {"result": "capture off"}
+        if c.execute("SELECT 1 FROM users WHERE right(regexp_replace(coalesce(mobile,''),'\\D','','g'),10)=%s", (phone[-10:],)).fetchone():
+            return {"result": "staff number - ignored"}
+        ct = c.execute("INSERT INTO wa_contacts(phone,name,conv) VALUES(%s,%s,%s) ON CONFLICT(phone) DO UPDATE SET name=coalesce(EXCLUDED.name,wa_contacts.name),"
+                       " conv=left(concat_ws(E'\\n',wa_contacts.conv,EXCLUDED.conv),6000), last_at=now() RETURNING *",
+                       (phone, name or None, text or None)).fetchone()
+        res = None
+        if ct["status"] == "crayon" or ct["lead_id"]:
+            lid, new = inbound_lead(c, {"channel": "WhatsApp", "source": "WhatsApp", "name": name, "phone": phone, "text": text})
+            res = f"{'new' if new else 'existing'} lead #{lid}"
+        elif ct["status"] in ("other", "not_lead"):
+            res = f"{ct['status']} chat - not a Crayon lead"
+        else:
+            ign = next((w for w in words_of(s, "lead_ignore_words") if f" {w} " in f" {(ct['conv'] or '').lower()} "), None)
+            k, hits = sort_text(s, ct["conv"])
+            how, note = "keywords", ", ".join(w for v in hits.values() for w in v)
+            if ign:
+                k, how, note = "not_lead", "ignore words", ign
+            elif k in (None, "mixed"):
+                a = ai_sort(ct["conv"])
+                if a in ("crayon", "other", "not_lead"):
+                    k, how, note = a, "Claude", note
+            if k in ("crayon", "other", "not_lead"):
+                c.execute("UPDATE wa_contacts SET status=%s, how=%s, note=%s, decided_at=now() WHERE phone=%s", (k, how, note[:300], phone))
+            if k == "crayon":
+                lid, new = inbound_lead(c, {"channel": "WhatsApp", "source": "WhatsApp", "name": name, "phone": phone, "text": ct["conv"],
+                                            "product": note[:120]})
+                c.execute("UPDATE wa_contacts SET lead_id=%s WHERE phone=%s", (lid, phone))
+                res = f"Crayon ({how}: {note}) - {'new' if new else 'existing'} lead #{lid}"
+            else:
+                res = {"other": "Bharat Steel / Metfraa chat - not ours", "not_lead": "not a lead"}.get(k, "to sort - no clear keywords yet")
+        c.execute("UPDATE lead_events SET result=%s WHERE ext_id=%s", (res, ext))
+    return {"result": res}
+
+
+@app.api_route("/hook/web", methods=["POST", "OPTIONS", "GET"])
+async def hook_web(request: Request, c=Depends(db)):
+    """Website enquiry forms post here (JSON or form fields: name, phone, email, company, city, product, message)."""
+    ensure_schema(c)
+    s = settings(c)
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    allowed = [o.strip().rstrip("/").lower() for o in (s.get("web_origins") or "").split(",") if o.strip()]
+    hdr = {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Access-Control-Allow-Methods": "POST, OPTIONS",
+           "Access-Control-Allow-Headers": "Content-Type"} if origin.lower() in allowed else {}
+    if request.method == "OPTIONS":
+        return Response(status_code=204 if hdr else 403, headers=hdr)
+    if request.method == "GET":
+        return {"ok": True, "note": "Website lead address is correct - forms POST here."}
+    if not hdr and request.query_params.get("t") != hook_token(c):
+        return JSONResponse({"error": "This website is not allowed to send leads (Settings > website origins)"}, 403)
+    ct = request.headers.get("content-type", "")
+    b = await request.json() if "json" in ct else dict(await request.form())
+    if (b.get("website") or "").strip():   # honeypot field filled by bots
+        return JSONResponse({"ok": True}, headers=hdr)
+    phone = re.sub(r"\D", "", str(b.get("phone") or b.get("mobile") or ""))
+    if len(phone) < 10 and not (b.get("email") or "").strip():
+        return JSONResponse({"error": "Please give a phone number or email"}, 400, headers=hdr)
+    with c.transaction():
+        ext = "web-" + hashlib.sha1(f"{phone}|{b.get('email')}|{b.get('message')}|{today_ist()}".encode()).hexdigest()[:20]
+        if not c.execute("INSERT INTO lead_events(channel,ext_id,phone,name,text,payload) VALUES('web',%s,%s,%s,%s,%s) ON CONFLICT(ext_id) DO NOTHING RETURNING id",
+                         (ext, phone, (b.get("name") or "")[:120], (b.get("message") or "")[:2000], json.dumps(b, default=str)[:8000])).fetchone():
+            return JSONResponse({"ok": True}, headers=hdr)
+        src = "Website" + (f" - {b.get('source') or b.get('utm_source')}" if (b.get("source") or b.get("utm_source")) else "")
+        lid, new = inbound_lead(c, {"channel": "Website", "source": src[:60], "name": (b.get("name") or "").strip(), "company": (b.get("company") or "").strip(),
+                                    "phone": phone or None, "email": (b.get("email") or "").strip() or None, "city": (b.get("city") or "").strip() or None,
+                                    "product": (b.get("product") or "").strip() or None, "text": (b.get("message") or "").strip()})
+        c.execute("UPDATE lead_events SET result=%s, lead_id=%s WHERE ext_id=%s", (f"{'new' if new else 'existing'} lead #{lid}", lid, ext))
+    return JSONResponse({"ok": True}, headers=hdr)
+
+
+@app.api_route("/api/cron/daily", methods=["GET", "POST"])
+def cron_daily(t: str = "", c=Depends(db)):
+    """Call once a morning (external cron): WhatsApp each owner their follow-ups due today / overdue."""
+    ensure_schema(c)
+    if not t or not hmac.compare_digest(t, hook_token(c)):
+        raise HTTPException(401, "bad token")
+    s, sent = settings(c), []
+    for o in c.execute("SELECT us.id, us.name, us.mobile, count(*) n, count(*) FILTER (WHERE x.next_follow_up < CURRENT_DATE) overdue,"
+                       " string_agg(x.company, ', ' ORDER BY x.next_follow_up) names FROM leads x JOIN users us ON us.id=x.owner_id"
+                       " WHERE x.next_follow_up <= CURRENT_DATE AND x.status NOT IN ('Converted','Lost') AND us.active GROUP BY us.id").fetchall():
+        okk = wa_template(o["mobile"], s.get("wa_tpl_followup"), {"name": o["name"].split()[0], "customer": (o["names"] or "")[:300],
+                          "task": f"{o['n']} follow-up(s) due" + (f", {o['overdue']} overdue" if o["overdue"] else ""), "time": today_ist().strftime("%d-%m-%Y")})
+        sent.append({"user": o["name"], "due": o["n"], "sent": okk})
+    return {"ok": True, "sent": sent}
+
+
+@app.get("/api/inbox")
+def lead_inbox(u=Depends(user), c=Depends(db)):
+    need(u, "sales")
+    s = settings(c)
+    out = {"pending": c.execute("SELECT * FROM wa_contacts WHERE status='pending' ORDER BY last_at DESC LIMIT 200").fetchall(),
+           "events": c.execute("SELECT id,channel,phone,name,left(text,160) text,result,lead_id,created_at FROM lead_events ORDER BY id DESC LIMIT 100").fetchall(),
+           "today": c.execute("SELECT count(*) FILTER (WHERE channel IN ('WhatsApp','Website') AND created_at::date=CURRENT_DATE) n FROM leads").fetchone()["n"],
+           "owner": (lead_owner(c) or {}).get("name"), "capture": s.get("lead_capture")}
+    if "admin" in u["role_set"]:
+        tok = hook_token(c)
+        out.update(wati_url=f"{APP_URL}/hook/wati?t={tok}", web_url=f"{APP_URL}/hook/web", cron_url=f"{APP_URL}/api/cron/daily?t={tok}",
+                   wa_ready=WA_READY, ai_ready=bool(os.environ.get("ANTHROPIC_API_KEY")))
+    return out
+
+
+@app.post("/api/inbox/{phone}/{decision}")
+def inbox_sort(phone: str, decision: str, u=Depends(user), c=Depends(db)):
+    need(u, "sales")
+    if decision not in ("crayon", "other", "not_lead"):
+        raise HTTPException(400, "bad choice")
+    with c.transaction():
+        ct = c.execute("SELECT * FROM wa_contacts WHERE phone=%s FOR UPDATE", (phone,)).fetchone()
+        if not ct:
+            raise HTTPException(404, "Not found")
+        c.execute("UPDATE wa_contacts SET status=%s, how='by hand', note=%s, decided_at=now() WHERE phone=%s", (decision, u["name"], phone))
+        if decision == "crayon":
+            lid, new = inbound_lead(c, {"channel": "WhatsApp", "source": "WhatsApp", "name": ct["name"], "phone": phone, "text": ct["conv"]})
+            c.execute("UPDATE wa_contacts SET lead_id=%s WHERE phone=%s", (lid, phone))
+            return {"lead_id": lid, "new": new}
+    return {"ok": True}
+
+
 # ================================================================ PETTY CASH
 PC_F = ["entry_date", "given_to", "account_head", "receipt", "expense", "remarks"]
 
@@ -2842,6 +3086,8 @@ async def save_jobcard(request: Request, rid: int = None, u=Depends(user), c=Dep
                 o = c.execute("SELECT status, customer_id FROM orders WHERE id=%s", (oid,)).fetchone()
                 if not o or o["status"] in ("Pending Approval", "Rejected"):
                     raise HTTPException(400, "The sales order must be approved first")
+                if o["status"] in ("Dispatched", "Closed"):
+                    raise HTTPException(400, f"The sales order is already {o['status']} - no more job cards")
                 b.setdefault("customer_id", o["customer_id"])
             if not (b.get("customer_id") or (b.get("customer_name") or "").strip()):
                 raise HTTPException(400, "Choose a customer or type the customer name")

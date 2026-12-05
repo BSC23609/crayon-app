@@ -82,7 +82,7 @@ table.t{width:100%;border-collapse:collapse;background:#fff;border:1px solid var
 <div id="app">
 <nav class="side"><div class="logo"><img src="/logo.png" alt="Crayon"></div>
 <div class="mod open" id="m_crm"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>CRM</span><i>&#9662;</i></div>
-<div class="mitems"><a data-v="sdash">CRM Dashboard</a><a data-v="leads">Leads</a><a data-v="fups">Follow-ups</a><a data-v="visits">Visits</a><a data-v="travel">Travel / KM</a></div></div>
+<div class="mitems"><a data-v="sdash">CRM Dashboard</a><a data-v="linbox">Lead Inbox (WhatsApp / Web)</a><a data-v="leads">Leads</a><a data-v="fups">Follow-ups</a><a data-v="visits">Visits</a><a data-v="travel">Travel / KM</a></div></div>
 <div class="mod open" id="m_sales"><div class="mhd" onclick="this.parentNode.classList.toggle('open')"><span>Sales &rarr; Dispatch</span><i>&#9662;</i></div>
 <div class="mitems"><a data-v="dash">Dashboard</a><a data-v="enq">Enquiries</a><a data-v="quote">Quotations</a><a data-v="order">Sales Orders (Tally)</a>
 <a data-v="jobs">Production Program</a><a data-v="dprog">Dispatch Program</a><a data-v="disp">Dispatches</a><a data-v="panal">Production Analysis</a>
@@ -136,7 +136,7 @@ document.querySelectorAll('.side a[data-v]').forEach(a=>a.onclick=()=>{location.
 window.onhashchange=route;
 function route(){const v=(location.hash.slice(1)||'dash').split('/')[0];document.querySelectorAll('.side a').forEach(a=>a.classList.toggle('on',a.dataset.v===v));
  const on=document.querySelector('.side a.on');if(on)on.closest('.mod').classList.add('open');
- ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups,pdash,pcoils,pcn,pprice,pjw,myreq,appr,cpay,gpout}[v]||dash)()}
+ ({dash,enq,quote,order,cut,disp,cust,prod,users,set,sdash,leads,visits,travel,jobs,coils,panal,masters,importer,petty,dprog,fups,pdash,pcoils,pcn,pprice,pjw,myreq,appr,cpay,gpout,linbox}[v]||dash)()}
 
 /* ---------- generic form modal ---------- */
 function field(f,val){const v=val??f.def??'';
@@ -873,6 +873,29 @@ async function cpay(){const rows=await api('/api/claims?scope=payments');
 async function gpout(){const [out,all]=await Promise.all([api('/api/gatepass?scope=out'),api('/api/gatepass?scope=all')]);
  $('#view').innerHTML=`<h2>Gate Pass Register</h2><div class="sec"><h4>Out right now (gate pass, not back)</h4>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'requester'},{l:'Out',k:'out_time'},{l:'Expected back',f:r=>{const late=r.in_time&&r.in_time<nowHM();return esc(r.in_time||'')+(late?' <span class="pill red">late</span>':'')}},{l:'Purpose',k:'purpose'},{l:'',f:r=>`<button class="btn sm" onclick="gpDo(${r.id},'return')">Mark back</button>`}],out)}</div>
  <div class="sec"><h4>All requests</h4>${table([{l:'Ref',k:'ref_no'},{l:'Name',k:'requester'},{l:'Dept',k:'department'},{l:'Type',f:r=>GPT[r.type]},{l:'Date',k:'req_date'},{l:'Time',f:r=>esc(r.out_time||'')+(r.in_time?' - '+esc(r.in_time):'')},{l:'Approver',k:'approver'},{l:'Status',f:r=>stp(r.status)},{l:'Back at',f:r=>r.returned_at?new Date(r.returned_at).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'}):''}],all)}</div>`}
+/* ---------- CRM: lead inbox (WATI + website) ---------- */
+async function linbox(){const d=await api('/api/inbox');const A=has('admin');let S=A?await api('/api/settings'):{};const U=A?await api('/api/users'):[];
+ const k=(l,v,a)=>`<div class="kpi ${a?'a':''}">${l}<b>${v}</b></div>`;
+ const snippet=`<form id="crayon-lead"><input name="name" placeholder="Name" required> <input name="phone" placeholder="Mobile" required> <input name="company" placeholder="Company"> <input name="city" placeholder="City"> <input name="product" placeholder="Product"> <textarea name="message" placeholder="Requirement"></textarea> <input name="website" style="display:none" tabindex="-1" autocomplete="off"> <button>Send</button></form>
+<script>document.getElementById('crayon-lead').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));f.source=new URLSearchParams(location.search).get('utm_source')||'organic';
+const r=await fetch('${d.web_url||''}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(f)});alert(r.ok?'Thank you - our team will call you shortly.':'Please call 74012 33000');e.target.reset()}<\/script>`;
+ $('#view').innerHTML=`<h2>Lead Inbox</h2><div class="kpis">${k('Online leads today',d.today)}${k('Leads go to',esc(d.owner||'-'))}${k('Chats to sort',d.pending.length,d.pending.length)}${k('Capture',d.capture==='off'?'Off':'On')}</div>
+ <div class="sec"><h4>WhatsApp chats to sort <span class="mut">(no clear product words yet)</span></h4>${table([{l:'Last message',f:r=>new Date(r.last_at).toLocaleString('en-IN')},{l:'Number',k:'phone'},{l:'Name',k:'name'},{l:'Messages',f:r=>'<span style="white-space:pre-wrap">'+esc((r.conv||'').slice(-300))+'</span>'},
+  {l:'',f:r=>`<button class="btn sm" onclick="inSort('${r.phone}','crayon')">Crayon lead</button> <button class="btn sm ghost" onclick="inSort('${r.phone}','other')">BSC / Metfraa</button> <button class="btn sm ghost" onclick="inSort('${r.phone}','not_lead')">Not a lead</button>`}],d.pending)}</div>
+ <div class="sec"><h4>Recent inbound messages / forms</h4>${table([{l:'Time',f:r=>new Date(r.created_at).toLocaleString('en-IN')},{l:'From',k:'channel'},{l:'Number',k:'phone'},{l:'Name',k:'name'},{l:'Message',k:'text'},{l:'Result',k:'result'}],d.events)}</div>
+ ${A?`<div class="sec"><h4>Setup (admin)</h4><div class="card"><p><b>1. WATI</b> &gt; Webhooks &gt; Add: <code>${esc(d.wati_url)}</code> · event <b>Message Received</b>. Same WhatsApp number as Bharat Steel - only Crayon chats become leads here (by product words${d.ai_ready?', then Claude':''}).</p>
+ <p><b>2. Website</b> forms post to <code>${esc(d.web_url)}</code>. Code for the website team:</p><textarea readonly style="width:100%;height:110px;font-family:monospace;font-size:11px">${esc(snippet)}</textarea>
+ <p><b>3. Daily follow-up reminder</b>: have a cron service open <code>${esc(d.cron_url)}</code> every morning (e.g. 9:00 AM).</p>
+ <p class="mut">WhatsApp sending: ${d.wa_ready?'ready':'<b>not set</b> - add WATI_API_URL and WATI_TOKEN in Vercel'}. Templates to create in WATI (Utility): <code>${esc(S.wa_tpl_lead_assigned)}</code> {{name}} {{lead}} {{phone}} {{message}} {{source}} · <code>${esc(S.wa_tpl_followup)}</code> {{name}} {{customer}} {{task}} {{time}}</p>
+ <div class="grid"><div><label>Leads go to</label><select id="s_owner"><option value="">-</option>${U.filter(x=>x.active).map(x=>`<option value="${x.id}" ${String(x.id)===String(S.lead_owner_id)?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div>
+ <div><label>Lead capture</label><select id="s_cap"><option value="on">On</option><option value="off" ${S.lead_capture==='off'?'selected':''}>Off</option></select></div>
+ <div style="grid-column:1/-1"><label>Crayon product words (comma separated)</label><textarea id="s_wc">${esc(S.lead_words_crayon||'')}</textarea></div>
+ <div style="grid-column:1/-1"><label>Bharat Steel / Metfraa words (chats with these are not ours)</label><textarea id="s_wo">${esc(S.lead_words_other||'')}</textarea></div>
+ <div style="grid-column:1/-1"><label>Ignore words (job seekers, spam)</label><input id="s_wi" value="${esc(S.lead_ignore_words||'')}"></div>
+ <div style="grid-column:1/-1"><label>Websites allowed to send leads</label><input id="s_wo2" value="${esc(S.web_origins||'')}"></div></div>
+ <div class="mfoot"><button class="btn" onclick="inSave()">Save lead settings</button></div></div></div>`:''}`}
+async function inSort(ph,d){const r=await post(`/api/inbox/${ph}/${d}`,{});toast(d==='crayon'?'Lead created':'Marked');linbox()}
+async function inSave(){await put('/api/settings',{lead_owner_id:$('#s_owner').value,lead_capture:$('#s_cap').value,lead_words_crayon:$('#s_wc').value,lead_words_other:$('#s_wo').value,lead_ignore_words:$('#s_wi').value,web_origins:$('#s_wo2').value});toast('Saved');linbox()}
 /* ---------- users & settings ---------- */
 const ROLES='admin, sales, approver, production, purchase, dispatch, accounts';
 async function users(){USERS=await api('/api/users');

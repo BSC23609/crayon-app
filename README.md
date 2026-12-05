@@ -57,3 +57,37 @@ vercel.json         routing for Vercel
 - **Production Analysis**: monthly SQM and KG, colours, thickness, types, brands, top customers (history 2023 – Sept 2026 imported from RETAIL_MASTER_2.xlsx).
 - **Admin → Import Data**: upload `crayon_import.json` once (safe to repeat).
 - New role: `purchase` (coil inward).
+
+
+## Four modules (builds C23-C26)
+
+- **CRM**: Lead Inbox (WATI WhatsApp + website forms -> leads for the lead owner, WhatsApp alert), Leads, Follow-ups, Visits, Travel / KM.
+- **Sales -> Dispatch**: Enquiries, Quotations, Sales Orders uploaded as Tally PDFs, Production Program (job cards from the SO cut list),
+  Dispatch Program (SO qty vs produced vs dispatched, +-2%), Dispatches, Customers, Products.
+- **Purchase**: JSW purchase register (coil level, JSW despatch Excel upload), credit notes receivable, JSW price lists, purchase vs sales,
+  job-work coils, coil stock.
+- **Requests**: gate pass / outpass / late arrival and expense claims (reporting-manager approval, one-tap WhatsApp links), claim payments,
+  gate pass register, petty cash.
+
+Extra Vercel environment variables:
+
+| Name | Use |
+|---|---|
+| `APP_URL` | `https://app.crayonroofings.com` (links in WhatsApp messages) |
+| `WATI_API_URL`, `WATI_TOKEN` | same WATI account as Bharat Steel - needed for every WhatsApp message |
+| `ANTHROPIC_API_KEY` (optional) | sorts unclear WhatsApp chats (Crayon / not ours) |
+
+WATI templates to create (Utility). Button URLs: `APP_URL/r/ga/{{token}}` approve, `/r/gr/{{token}}` reject (gate pass),
+`/r/ca/{{token}}`, `/r/cr/{{token}}` (claims).
+
+| Template | Variables |
+|---|---|
+| crayon_lead_assigned | name, lead, phone, message, source |
+| crayon_followup_reminder | name, customer, task, time |
+| crayon_gatepass_request | name, ref, requester, type, purpose, date, time, token |
+| crayon_gatepass_result | name, ref, type, status, approver, reason |
+| crayon_claim_request | name, ref, requester, form, period, total, token |
+| crayon_claim_result | name, ref, status, by, total, note |
+
+Webhooks: WATI > Webhooks > `APP_URL/hook/wati?t=<token>` (Message Received). Website forms POST to `APP_URL/hook/web`.
+Daily follow-up reminder: external cron opens `APP_URL/api/cron/daily?t=<token>` each morning. The token is shown in CRM > Lead Inbox (admin).

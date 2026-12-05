@@ -11,6 +11,10 @@
     {
       "source": "/r/(.*)",
       "destination": "/api/index"
+    },
+    {
+      "source": "/hook/(.*)",
+      "destination": "/api/index"
     }
   ],
   "headers": [
